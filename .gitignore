@@ -1,0 +1,13 @@
+# 機密：API 金鑰
+.env
+
+# 本機資料庫（錯題病歷庫、測試資料）
+data/
+*.db
+*.db-journal
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
