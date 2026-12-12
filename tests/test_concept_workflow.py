@@ -294,3 +294,77 @@ def test_llm_generate_failure_falls_back_to_generic(client: FakeClaude) -> None:
     assert result.source == ConceptSource.GENERIC
     assert result.guardrail_passed
     assert result.thought_path == GENERIC_THOUGHT_PATH
+
+
+# ---------- LLM 自然觀念拆解（explanation） ----------
+
+FORMULA_QUERY = "特徵方程式 $\det(A - \lambda I) = 0$ 這個公式是怎麼來的？"
+EXPLAINED = GENERATED.model_copy(
+    update={
+        "explanation": r"特徵值的定義是 $A\vec{v} = \lambda\vec{v}$ 有非零解；移項後變成齊次方程組，"
+        r"而齊次方程組有非零解的條件正好和行列式有關。",
+        "thought_path": [
+            r"1. 從定義出發：$A\vec{v} = \lambda\vec{v}$ 移項後，可以寫成什麼矩陣乘向量的形式？",
+            r"2. 關鍵轉折：$(A - \lambda I)\vec{v} = \vec{0}$ 要有非零解，矩陣 $A - \lambda I$ 必須可逆嗎？",
+            "3. 連到行列式：不可逆的矩陣，它的行列式會是多少？",
+        ],
+    }
+)
+
+
+def test_llm_generated_explanation_is_rendered_naturally() -> None:
+    client = generated(EXPLAINED)
+    result = workflow_with(client).run(FORMULA_QUERY)
+
+    assert result.source == ConceptSource.LLM_GENERATED
+    assert result.explanation == EXPLAINED.explanation
+    md = result.formatted_markdown
+    assert EXPLAINED.explanation in md
+    assert md.index(EXPLAINED.explanation) < md.index("**📍 一步步推導看看**") < md.index("**🔗 相關觀念聯想**")
+    # 不再是寫死的通用罐頭模板
+    for canned in GENERIC_THOUGHT_PATH:
+        assert canned not in md
+    assert "題庫中暫無完全對應的單元" not in md
+
+
+def test_generate_prompt_asks_for_tailored_explanation_not_fixed_template() -> None:
+    client = generated(EXPLAINED)
+    workflow_with(client).run(FORMULA_QUERY)
+
+    system = client.calls[0]["system"]
+    assert "explanation" in system
+    assert "不要套用制式模板" in system
+    assert "1. 題目關鍵字：" not in system  # 生成模式不強制固定標題
+    assert client.calls[0]["messages"][0]["content"] == f"<question>\n{FORMULA_QUERY}\n</question>"
+
+
+def test_llm_generated_explanation_leak_falls_back_to_generic() -> None:
+    concept = EXPLAINED.model_copy(update={"explanation": "其實答案就是 λ = 3"})
+    result = workflow_with(generated(concept)).run(FORMULA_QUERY, final_answer="λ=3")
+
+    assert result.source == ConceptSource.GENERIC
+    assert not result.guardrail_passed
+    assert result.explanation == ""
+    assert "λ = 3" not in result.formatted_markdown
+
+
+def test_api_key_creates_real_client_for_generation(monkeypatch: pytest.MonkeyPatch) -> None:
+    """有 GEMINI_API_KEY 時 ConceptRAGWorkflow 會建立 LLM client 並真正呼叫 parse_structured。"""
+    from src.core.llm_client import DualLLMClient
+    from src.workflows.concept_rag import workflow as workflow_module
+
+    monkeypatch.setenv("GEMINI_API_KEY", "fake-gemini-key")
+    calls: list[Any] = []
+
+    def fake_parse(client: Any, *, system: str, content: Any, output_model: type) -> Any:
+        calls.append((client, output_model))
+        return EXPLAINED
+
+    monkeypatch.setattr(workflow_module, "parse_structured", fake_parse)
+    workflow = ConceptRAGWorkflow()
+
+    assert isinstance(workflow.client, DualLLMClient) and workflow.client.provider == "gemini"
+    result = workflow.run(FORMULA_QUERY)
+    assert calls and calls[0][1] is GeneratedConcept
+    assert result.source == ConceptSource.LLM_GENERATED
+    assert EXPLAINED.explanation in result.formatted_markdown

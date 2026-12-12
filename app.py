@@ -3,15 +3,22 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 from dataclasses import dataclass
 from enum import Enum
 
-import streamlit as st
-from pydantic import BaseModel
-from streamlit.delta_generator import DeltaGenerator
+from dotenv import load_dotenv
+
+# 必須在 import 任何 src.* 模組之前：以 .env 的最新內容覆寫行程中殘留的舊金鑰。
+# Streamlit 伺服器是長時間執行的行程，不覆寫的話，啟動時載入的（可能已失效的）金鑰會一直沿用。
+load_dotenv(override=True)
+
+import streamlit as st  # noqa: E402
+from pydantic import BaseModel  # noqa: E402
+from streamlit.delta_generator import DeltaGenerator  # noqa: E402
 
 from src.core.intent_router import IntentRouter, RouterDecision, WorkflowIntent
-from src.core.llm_client import has_api_key
+from src.core.llm_client import get_api_key, has_api_key
 from src.core.ocr_engine import OCREngine, OCRResult
 from src.workflows.concept_rag.workflow import ConceptRAGWorkflow
 from src.workflows.diagnosis.draft_correction import (
@@ -174,44 +181,87 @@ class ActiveProblem(BaseModel):
         return cls(question_latex=query.query_text, draft_latex=query.draft_latex or "", final_answer=query.final_answer)
 
 
+logger = logging.getLogger(__name__)
+
+
+def llm_key_fingerprint() -> str:
+    """目前 API Key 的指紋（雜湊，不保存金鑰本身）。
+
+    含 LLM client 的元件以此作為快取鍵：`.env` / `st.secrets` 的金鑰一變更就重建 client，
+    避免 `st.cache_resource` 在伺服器生命週期內一直沿用建立當下（可能已失效）的金鑰。
+    """
+    raw = f"{get_api_key('GEMINI_API_KEY') or ''}|{get_api_key('ANTHROPIC_API_KEY') or ''}"
+    return hashlib.sha256(raw.encode()).hexdigest()[:16]
+
+
 @st.cache_resource
-def get_ocr_engine() -> OCREngine:
-    # 有 ANTHROPIC_API_KEY 時使用 Claude Vision，否則自動降級為 Mock
+def _ocr_engine_for(key_fingerprint: str) -> OCREngine:
     return OCREngine()
 
 
+def get_ocr_engine() -> OCREngine:
+    # 有 API Key 時使用 Vision，否則自動降級為 Mock
+    return _ocr_engine_for(llm_key_fingerprint())
+
+
 @st.cache_resource
-def get_router() -> IntentRouter:
+def _router_for(key_fingerprint: str) -> IntentRouter:
     return IntentRouter()
 
 
+def get_router() -> IntentRouter:
+    # 有 API Key 時以 LLM 語意分類，否則使用關鍵字；金鑰變更時自動重建
+    return _router_for(llm_key_fingerprint())
+
+
 @st.cache_resource
-def get_diagnosis_workflow() -> DiagnosisWorkflow:
+def _diagnosis_workflow_for(key_fingerprint: str) -> DiagnosisWorkflow:
     return DiagnosisWorkflow()
 
 
+def get_diagnosis_workflow() -> DiagnosisWorkflow:
+    # 有 API Key 時使用 LLM，否則降級為離線保底；金鑰變更時自動重建
+    return _diagnosis_workflow_for(llm_key_fingerprint())
+
+
 @st.cache_resource
-def get_concept_workflow() -> ConceptRAGWorkflow:
-    # 有 ANTHROPIC_API_KEY 時由 Claude 微調／生成，否則使用題庫與通用思考路徑
+def _concept_workflow_for(key_fingerprint: str) -> ConceptRAGWorkflow:
     return ConceptRAGWorkflow()
 
 
+def get_concept_workflow() -> ConceptRAGWorkflow:
+    # 有 API Key 時使用 LLM，否則降級為離線保底；金鑰變更時自動重建
+    return _concept_workflow_for(llm_key_fingerprint())
+
+
 @st.cache_resource
-def get_socratic_guard() -> SocraticGuard:
-    # 有 GEMINI_API_KEY / ANTHROPIC_API_KEY 時由 LLM 進行多輪追問與自由對話，否則使用 Mock 回覆
+def _socratic_guard_for(key_fingerprint: str) -> SocraticGuard:
     return SocraticGuard()
 
 
+def get_socratic_guard() -> SocraticGuard:
+    # 有 API Key 時使用 LLM，否則降級為離線保底；金鑰變更時自動重建
+    return _socratic_guard_for(llm_key_fingerprint())
+
+
 @st.cache_resource
-def get_correction_interpreter() -> CorrectionInterpreter:
-    # 有 ANTHROPIC_API_KEY 時由 Claude 解讀口語更正，否則只使用規則解析
+def _correction_interpreter_for(key_fingerprint: str) -> CorrectionInterpreter:
     return CorrectionInterpreter()
 
 
+def get_correction_interpreter() -> CorrectionInterpreter:
+    # 有 API Key 時使用 LLM，否則降級為離線保底；金鑰變更時自動重建
+    return _correction_interpreter_for(llm_key_fingerprint())
+
+
 @st.cache_resource
-def get_combo_generator() -> ComboProblemGenerator:
-    # 有 ANTHROPIC_API_KEY 時由 Claude 即時出題，否則使用離線保底題庫
+def _combo_generator_for(key_fingerprint: str) -> ComboProblemGenerator:
     return ComboProblemGenerator()
+
+
+def get_combo_generator() -> ComboProblemGenerator:
+    # 有 API Key 時使用 LLM，否則降級為離線保底；金鑰變更時自動重建
+    return _combo_generator_for(llm_key_fingerprint())
 
 
 @st.cache_resource
@@ -999,14 +1049,20 @@ def run_free_chat(user_text: str, debug: str) -> dict[str, object]:
         "debug": debug,
     }
     if not has_api_key():
-        fallback["debug"] = f"{debug} | 📴 離線保底：未設定 API Key"
+        logger.warning("一般對話未呼叫 LLM：未設定 GEMINI_API_KEY / ANTHROPIC_API_KEY")
+        fallback["debug"] = f"{debug} | ⚠️ LLM 暫時無法回覆（原因：no_key），改用預設招呼"
         return fallback
-    with st.spinner("正在思考..."):
-        response = get_socratic_guard().free_chat(recent_chat_history(), user_text)
-    if response is None:
-        fallback["debug"] = f"{debug} | ⚠️ LLM 暫時無法回覆，改用預設招呼"
+    try:
+        with st.spinner("正在思考..."):
+            outcome = get_socratic_guard().free_chat(recent_chat_history(), user_text)
+    except Exception as e:  # noqa: BLE001 — 防禦性保底，正常情況 free_chat 不會拋出
+        logger.warning("free_chat 發生未預期錯誤", exc_info=True)
+        fallback["debug"] = f"{debug} | ⚠️ LLM 暫時無法回覆（原因：unexpected: {type(e).__name__}），改用預設招呼"
         return fallback
-    return {"role": "assistant", "content": response.reply, "debug": f"{debug} | 💬 LLM 自由對話"}
+    if outcome.response is None:
+        fallback["debug"] = f"{debug} | ⚠️ LLM 暫時無法回覆（原因：{outcome.failure_reason}），改用預設招呼"
+        return fallback
+    return {"role": "assistant", "content": outcome.response.reply, "debug": f"{debug} | 💬 LLM 自由對話"}
 
 
 def correct_problem(problem: ActiveProblem, correction: DraftCorrection) -> ActiveProblem | None:
@@ -1174,11 +1230,19 @@ def handle_input(user_text: str, ocr_result: OCRResult | None) -> None:
     # 圖片已診斷過後，草稿不再強制把每句話導向診斷，改依文字內容判斷意圖
     image_diagnosed = current_image_diagnosis(ocr_result) is not None
     has_draft = ocr_result.has_handwritten_draft if ocr_result and not image_diagnosed else False
-    decision: RouterDecision = get_router().route(user_text, has_draft=has_draft)
     problem: ActiveProblem | None = st.session_state.active_problem
-    is_followup = problem is not None and (
-        decision.intent == WorkflowIntent.GENERAL_CHAT
-        or (decision.intent == WorkflowIntent.DIAGNOSIS and image_diagnosed)
+    # 已有討論中的題目（或正在作答相似題）時，後續路徑不看意圖細分：只有 REPORT（硬規則）與
+    # 新草稿圖片（硬規則）會改變去向，其餘一律追問／作答檢核。因此跳過 LLM 意圖分類，省下一次呼叫。
+    # 更正流程由 resolve_correction() 獨立判斷，不受影響。
+    context_locked = problem is not None or st.session_state.practice_session is not None
+    decision: RouterDecision = get_router().route(user_text, has_draft=has_draft, allow_llm=not context_locked)
+    # 已有討論中的題目：除了查看報告，一律接續多輪追問（含「這個公式怎麼來的」等觀念類追問），
+    # 讓 LLM 依題目與對話歷史展開，不被關鍵字分流搶走上下文。
+    # 唯一例外：剛上傳、尚未診斷的新草稿圖片（has_draft）是新題目，仍進入診斷。
+    is_followup = (
+        problem is not None
+        and decision.intent != WorkflowIntent.REPORT
+        and not (decision.intent == WorkflowIntent.DIAGNOSIS and has_draft)
     )
 
     debug = f"🧭 分流：{decision.intent.value}（{decision.confidence:.0%}）— {decision.reason}"

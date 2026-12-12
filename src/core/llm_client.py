@@ -4,6 +4,7 @@
 - 優先讀取 `GEMINI_API_KEY`（走免費額度；依 `GEMINI_MODELS` 備援順序逐一嘗試）
 - 若無 Gemini Key，則讀取 `ANTHROPIC_API_KEY`（使用 claude-sonnet-5-5）
 - 兩者皆未設定時 `create_client()` 回傳 None，由各元件自動降級為 Mock。
+- 金鑰來源：環境變數（本機 `.env`）優先，其次為 Streamlit 雲端的 `st.secrets`。
 
 Gemini 穩定度：遇到暫時性錯誤（429 / 5xx / 逾時 / 連線失敗）或模型不存在（404）時，
 短暫等待後自動切換下一顆備援模型；所有模型都失敗才拋出 `LLMResponseError`。
@@ -58,9 +59,25 @@ def gemini_models() -> list[str]:
     return models or list(DEFAULT_GEMINI_MODELS)
 
 
+def get_api_key(name: str) -> str | None:
+    """讀取 API Key：先看環境變數（本機 `.env`），再看 Streamlit 雲端的 `st.secrets`。"""
+    value = os.getenv(name)
+    if value:
+        return value.strip() or None
+    try:
+        import streamlit as st
+
+        secret = st.secrets.get(name)
+    except Exception:  # 未安裝 streamlit、沒有 secrets.toml 等情況都視為未設定
+        return None
+    if not secret:
+        return None
+    return str(secret).strip() or None
+
+
 def has_api_key() -> bool:
     """是否設定了任一 LLM 金鑰（決定要走真 LLM 還是離線保底）。"""
-    return bool(os.getenv("GEMINI_API_KEY") or os.getenv("ANTHROPIC_API_KEY"))
+    return bool(get_api_key("GEMINI_API_KEY") or get_api_key("ANTHROPIC_API_KEY"))
 
 
 def create_client(api_key: str | None = None) -> DualLLMClient | None:
@@ -74,13 +91,13 @@ def create_client(api_key: str | None = None) -> DualLLMClient | None:
         return DualLLMClient(provider="gemini", sdk_client=genai.Client(api_key=api_key))
 
     # 2. 優先檢查免費的 GEMINI_API_KEY
-    gemini_key = os.getenv("GEMINI_API_KEY")
+    gemini_key = get_api_key("GEMINI_API_KEY")
     if gemini_key:
         from google import genai
         return DualLLMClient(provider="gemini", sdk_client=genai.Client(api_key=gemini_key))
 
     # 3. 其次檢查 ANTHROPIC_API_KEY
-    anthropic_key = os.getenv("ANTHROPIC_API_KEY")
+    anthropic_key = get_api_key("ANTHROPIC_API_KEY")
     if anthropic_key:
         from anthropic import Anthropic
         return DualLLMClient(provider="claude", sdk_client=Anthropic(api_key=anthropic_key))
@@ -147,6 +164,7 @@ def _parse_gemini(client: DualLLMClient, *, system: str, content: str | list[dic
     )
     models = gemini_models()
     errors: list[str] = []
+    last_error: Exception | None = None
     for index, model in enumerate(models):
         if index > 0:
             _backoff(GEMINI_RETRY_DELAY_SECONDS * index)
@@ -157,6 +175,7 @@ def _parse_gemini(client: DualLLMClient, *, system: str, content: str | list[dic
                 raise LLMResponseError(f"Gemini API 呼叫失敗（{model}）：{exc}") from exc
             logger.warning("Gemini 模型 %s 暫時無法使用，改用下一顆備援：%s", model, exc)
             errors.append(f"{model}: {exc}")
+            last_error = exc
             continue
 
         if response.parsed is None:
@@ -166,7 +185,7 @@ def _parse_gemini(client: DualLLMClient, *, system: str, content: str | list[dic
             return response.parsed
         return output_model.model_validate(response.parsed)
 
-    raise LLMResponseError("Gemini 所有備援模型皆呼叫失敗：" + " | ".join(errors))
+    raise LLMResponseError("Gemini 所有備援模型皆呼叫失敗：" + " | ".join(errors)) from last_error
 
 
 def _parse_claude(sdk_client: Any, *, system: str, content: str | list[dict[str, Any]], output_model: type[T]) -> T:

@@ -1422,14 +1422,102 @@ def test_followup_on_diagnosed_image_does_not_rediagnose(
 
 
 @pytest.mark.usefixtures("uploaded_image")
-def test_concept_question_on_diagnosed_image_goes_to_concept(followup_calls: list[dict[str, Any]]) -> None:
+def test_concept_question_on_diagnosed_image_goes_to_followup(followup_calls: list[dict[str, Any]]) -> None:
+    """已診斷圖片後的觀念類追問（命中 CONCEPT_KEYWORDS）也接續多輪追問，不被分流到觀念模板。"""
     at = start_app()
     at.button(key="action_diagnose").click().run()
     at.chat_input[0].set_value("什麼是判別式？").run()
 
     assert not at.exception
+    assert len(followup_calls) == 1
+    assert followup_calls[0]["student_reply"] == "什麼是判別式？"
+    assert at.main.caption[-1].value.startswith("💬 蘇格拉底追問")
+
+
+FORMULA_FOLLOWUP = "可以詳細展開說說這個公式怎麼來的嗎"
+
+
+def test_formula_derivation_question_with_active_problem_goes_to_followup(
+    followup_calls: list[dict[str, Any]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """有討論中的題目時，含「公式」的推導追問走 run_followup 並帶上題目上下文，不呼叫 ConceptRAGWorkflow。"""
+    concept_runs: list[str] = []
+    original_run = ConceptRAGWorkflow.run
+
+    def spy_run(self: ConceptRAGWorkflow, query_text: str, **kwargs: Any) -> Any:
+        concept_runs.append(query_text)
+        return original_run(self, query_text, **kwargs)
+
+    monkeypatch.setattr(ConceptRAGWorkflow, "run", spy_run)
+    case = TEST_CASES[0]
+    at = start_app()
+    at.sidebar.button(key="test_case_0").click().run()
+    at.chat_input[0].set_value(FORMULA_FOLLOWUP).run()
+
+    assert not at.exception
+    assert concept_runs == []
+    assert len(followup_calls) == 1
+    call = followup_calls[0]
+    assert call["student_reply"] == FORMULA_FOLLOWUP
+    assert call["question_latex"] == case.question
+    assert call["draft_latex"] == case.draft
+    assert call["final_answer"] == case.final_answer
+    assert any(turn.role == "assistant" for turn in call["chat_history"])  # 帶上先前的診斷對話
+    assert at.main.caption[-1].value.startswith("💬 蘇格拉底追問")
+
+
+def test_formula_question_without_active_problem_still_goes_to_concept(followup_calls: list[dict[str, Any]]) -> None:
+    at = start_app()
+    at.chat_input[0].set_value(FORMULA_FOLLOWUP).run()
+
+    assert not at.exception
     assert followup_calls == []
     assert at.main.caption[-1].value.startswith("🧠 觀念聯想導引")
+
+
+def test_concept_question_with_api_key_uses_llm_generation(
+    monkeypatch: pytest.MonkeyPatch, followup_calls: list[dict[str, Any]]
+) -> None:
+    """無 active_problem、有 API Key、題庫未命中：由 LLM 針對提問生成自然觀念拆解，而非通用罐頭模板。"""
+    from src.workflows.concept_rag import workflow as concept_module
+    from src.workflows.concept_rag.workflow import GENERIC_THOUGHT_PATH, GeneratedConcept
+
+    generated = GeneratedConcept(
+        concept_title="矩陣：特徵方程式的由來",
+        category="矩陣",
+        explanation=r"特徵值的定義是 $A\vec{v} = \lambda\vec{v}$ 有非零解，移項後就和行列式連上關係。",
+        thought_path=[
+            r"1. 從定義出發：$A\vec{v} = \lambda\vec{v}$ 可以移項成什麼形式？",
+            "2. 關鍵轉折：齊次方程組什麼時候會有非零解？",
+            "3. 連到行列式：不可逆矩陣的行列式是多少？",
+        ],
+        related_concepts=["行列式：判斷矩陣是否可逆", "常見陷阱：$\\lambda I$ 只減在主對角線上"],
+    )
+    prompts: list[str] = []
+
+    def fake_parse(client: Any, *, system: str, content: Any, output_model: type) -> Any:
+        prompts.append(content)
+        assert output_model is GeneratedConcept
+        return generated
+
+    monkeypatch.setenv("GEMINI_API_KEY", "fake-gemini-key")
+    monkeypatch.setattr(concept_module, "parse_structured", fake_parse)
+    st.cache_resource.clear()  # 讓 get_concept_workflow() 以有金鑰的環境重新建立
+    try:
+        question = "特徵值的公式是怎麼來的？"
+        at = start_app()
+        at.chat_input[0].set_value(question).run()
+    finally:
+        st.cache_resource.clear()
+
+    assert not at.exception
+    assert followup_calls == []
+    assert prompts == [f"<question>\n{question}\n</question>"]
+    md = last_assistant_text(at)
+    assert space_inline_math(generated.explanation) in md
+    assert "由 AI 依題目整理" in md
+    assert not any(step in md for step in GENERIC_THOUGHT_PATH)
+    assert at.main.caption[-1].value == "🧠 觀念聯想導引 | 🛡️ Guardrail：✅ 通過"
 
 
 def test_followup_after_concept_query(followup_calls: list[dict[str, Any]]) -> None:
