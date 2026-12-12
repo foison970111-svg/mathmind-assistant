@@ -102,6 +102,7 @@ class IntentRouter:
                 system=ROUTER_SYSTEM_PROMPT,
                 content=f"<student_message>\n{text}\n</student_message>",
                 output_model=RouterDecision,
+                tier="fast",  # 輕量分類：極速模型，延遲壓在 1 秒內
             )
         except Exception as exc:  # noqa: BLE001 — 任何失敗都退回關鍵字分流
             logger.warning("LLM 意圖分類失敗，改用關鍵字備援：%r", exc)

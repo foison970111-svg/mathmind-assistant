@@ -6,8 +6,11 @@
 - 兩者皆未設定時 `create_client()` 回傳 None，由各元件自動降級為 Mock。
 - 金鑰來源：環境變數（本機 `.env`）優先，其次為 Streamlit 雲端的 `st.secrets`。
 
-Gemini 穩定度：遇到暫時性錯誤（429 / 5xx / 逾時 / 連線失敗）或模型不存在（404）時，
-短暫等待後自動切換下一顆備援模型；所有模型都失敗才拋出 `LLMResponseError`。
+任務分級（`tier`）：`quality`（預設，教學互動與診斷）用高品質主力模型；`fast`（意圖分流）用輕量模型。
+
+Gemini 穩定度：單次呼叫逾時 10 秒；遇到暫時性錯誤（429 / 5xx / 逾時 / 連線失敗）或模型不存在（404）時，
+不對同一顆模型重試，0.1 秒後立即切換下一顆候補；候補全數暫時失敗且設有 `ANTHROPIC_API_KEY` 時，
+由 Claude 跨廠牌接手；仍失敗才拋出 `LLMResponseError`。
 """
 
 from __future__ import annotations
@@ -28,12 +31,27 @@ load_dotenv()
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_GEMINI_MODELS: tuple[str, ...] = ("gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-3-flash")
+Tier = Literal["quality", "fast"]
+
+# 任務分級：quality＝所有教學互動、診斷、OCR、出題（預設）；fast＝輕量分類（意圖分流）
+DEFAULT_GEMINI_MODELS_BY_TIER: dict[Tier, tuple[str, ...]] = {
+    "quality": ("gemini-2.5-flash", "gemini-3.5-flash", "gemini-3-flash"),
+    "fast": ("gemini-2.5-flash-lite", "gemini-3.5-flash-lite"),
+}
+# 可用環境變數覆寫各級候補順序（逗號分隔）；GEMINI_MODELS 沿用為 quality 級的覆寫
+GEMINI_MODELS_ENV: dict[Tier, str] = {"quality": "GEMINI_MODELS", "fast": "GEMINI_FAST_MODELS"}
+DEFAULT_GEMINI_MODELS = DEFAULT_GEMINI_MODELS_BY_TIER["quality"]  # 相容舊名稱
 GEMINI_MODEL = DEFAULT_GEMINI_MODELS[0]  # 相容舊名稱：主要模型
-CLAUDE_MODEL = "claude-sonnet-5-5"
+
+CLAUDE_MODELS_BY_TIER: dict[Tier, str] = {"quality": "claude-sonnet-5-5", "fast": "claude-haiku-5-5"}
+CLAUDE_MODEL = CLAUDE_MODELS_BY_TIER["quality"]
 MAX_TOKENS = 16000
 FALLBACK_BETA = "server-side-fallback-2026-07-01"
-GEMINI_RETRY_DELAY_SECONDS = 1.0
+
+# 503 / 429 不死等：單次呼叫逾時要短，切換下一顆模型前只停 0.1 秒
+GEMINI_TIMEOUT_SECONDS = 10.0
+GEMINI_RETRY_DELAY_SECONDS = 0.1
+CLAUDE_FALLBACK_TIMEOUT_SECONDS = 60.0  # 跨廠牌接手時的 Claude 呼叫上限（結構化長輸出需要較長時間）
 
 TRANSIENT_STATUS_CODES = frozenset({408, 429, 500, 502, 503, 504})
 MODEL_UNAVAILABLE_CODES = frozenset({404})
@@ -54,11 +72,11 @@ class DualLLMClient:
     sdk_client: Any
 
 
-def gemini_models() -> list[str]:
-    """Gemini 備援順序；可用環境變數 `GEMINI_MODELS`（逗號分隔）覆寫。"""
-    raw = os.getenv("GEMINI_MODELS", "")
+def gemini_models(tier: Tier = "quality") -> list[str]:
+    """該任務等級的 Gemini 候補順序；可用 `GEMINI_MODELS`（quality）/`GEMINI_FAST_MODELS`（fast）覆寫。"""
+    raw = os.getenv(GEMINI_MODELS_ENV[tier], "")
     models = [name.strip() for name in raw.split(",") if name.strip()]
-    return models or list(DEFAULT_GEMINI_MODELS)
+    return models or list(DEFAULT_GEMINI_MODELS_BY_TIER[tier])
 
 
 def get_api_key(name: str) -> str | None:
@@ -155,7 +173,45 @@ def _backoff(seconds: float) -> None:
     time.sleep(seconds)
 
 
-def _parse_gemini(client: DualLLMClient, *, system: str, content: str | list[dict[str, Any]], output_model: type[T]) -> T:
+def _claude_fallback_client() -> Any | None:
+    """Gemini 全部候補暫時失敗時的跨廠牌接手 client；未設定 `ANTHROPIC_API_KEY` 時回傳 None。"""
+    key = get_api_key("ANTHROPIC_API_KEY")
+    if not key:
+        return None
+    from anthropic import Anthropic
+
+    return Anthropic(api_key=key, timeout=CLAUDE_FALLBACK_TIMEOUT_SECONDS)
+
+
+class _AllGeminiModelsBusy(LLMResponseError):
+    """Gemini 該級所有候補模型都遇到暫時性錯誤（可交給 Claude 接手）。"""
+
+
+def _parse_gemini_with_fallback(
+    client: DualLLMClient, *, system: str, content: str | list[dict[str, Any]], output_model: type[T], tier: Tier
+) -> T:
+    """Gemini 候補全數暫時失敗且有 `ANTHROPIC_API_KEY` 時，自動改由 Claude 完成本次結構化生成。"""
+    try:
+        return _parse_gemini(client, system=system, content=content, output_model=output_model, tier=tier)
+    except _AllGeminiModelsBusy as busy:
+        claude = _claude_fallback_client()
+        if claude is None:
+            raise
+        logger.warning("Gemini 候補模型全數暫時無法使用，改由 Claude（%s）接手", CLAUDE_MODELS_BY_TIER[tier])
+        try:
+            return _parse_claude(claude, system=system, content=content, output_model=output_model, tier=tier)
+        except Exception as exc:
+            raise LLMResponseError(f"{busy}；Claude 備援也失敗：{exc}") from exc
+
+
+def _parse_gemini(
+    client: DualLLMClient,
+    *,
+    system: str,
+    content: str | list[dict[str, Any]],
+    output_model: type[T],
+    tier: Tier = "quality",
+) -> T:
     from google.genai import types
 
     gemini_contents = _convert_content_to_gemini_parts(content)
@@ -163,13 +219,14 @@ def _parse_gemini(client: DualLLMClient, *, system: str, content: str | list[dic
         system_instruction=system,
         response_mime_type="application/json",
         response_schema=output_model,
+        http_options=types.HttpOptions(timeout=int(GEMINI_TIMEOUT_SECONDS * 1000)),  # 毫秒
     )
-    models = gemini_models()
+    models = gemini_models(tier)
     errors: list[str] = []
     last_error: Exception | None = None
     for index, model in enumerate(models):
         if index > 0:
-            _backoff(GEMINI_RETRY_DELAY_SECONDS * index)
+            _backoff(GEMINI_RETRY_DELAY_SECONDS)  # 不對同一顆模型重試，0.1 秒後直接換下一顆
         try:
             response = client.sdk_client.models.generate_content(model=model, contents=gemini_contents, config=config)
         except Exception as exc:
@@ -187,12 +244,19 @@ def _parse_gemini(client: DualLLMClient, *, system: str, content: str | list[dic
             return response.parsed
         return output_model.model_validate(response.parsed)
 
-    raise LLMResponseError("Gemini 所有備援模型皆呼叫失敗：" + " | ".join(errors)) from last_error
+    raise _AllGeminiModelsBusy("Gemini 所有備援模型皆呼叫失敗：" + " | ".join(errors)) from last_error
 
 
-def _parse_claude(sdk_client: Any, *, system: str, content: str | list[dict[str, Any]], output_model: type[T]) -> T:
+def _parse_claude(
+    sdk_client: Any,
+    *,
+    system: str,
+    content: str | list[dict[str, Any]],
+    output_model: type[T],
+    tier: Tier = "quality",
+) -> T:
     response = sdk_client.beta.messages.parse(
-        model=CLAUDE_MODEL,
+        model=CLAUDE_MODELS_BY_TIER[tier],
         max_tokens=MAX_TOKENS,
         system=system,
         messages=[{"role": "user", "content": content}],
@@ -217,18 +281,25 @@ def parse_structured(
     system: str,
     content: str | list[dict[str, Any]],
     output_model: type[T],
+    tier: Tier = "quality",
 ) -> T:
     """依 client 廠商自動呼叫 Gemini 或 Claude，並驗證 Pydantic 結構化輸出。
 
-    為向下相容，也接受未包裝的 Anthropic SDK client（直接視為 Claude）。
-    回傳前一律修復被 JSON 控制字元吃掉的 LaTeX 反斜線（如 `rac` → `rac`），
+    Args:
+        tier: 任務等級。`"quality"`（預設）＝教學診斷、觀念引導、追問、OCR、出題，用高品質主力模型；
+            `"fast"`＝輕量分類（意圖分流），用極速輕量模型。
+
+    Gemini 遇 503 / 429 / 逾時：0.1 秒內換下一顆候補；候補全數暫時失敗且設有 `ANTHROPIC_API_KEY` 時，
+    改由 Claude 接手。為向下相容，也接受未包裝的 Anthropic SDK client（直接視為 Claude）。
+    回傳前一律修復被 JSON 控制字元吃掉的 LaTeX 反斜線（如換頁字元 + `rac` → `\\frac`），
     讓 Guardrail 比對與畫面顯示都拿到正確的算式。
     """
+    kwargs: dict[str, Any] = {"system": system, "content": content, "output_model": output_model, "tier": tier}
     if isinstance(client, DualLLMClient):
         if client.provider == "gemini":
-            result = _parse_gemini(client, system=system, content=content, output_model=output_model)
+            result = _parse_gemini_with_fallback(client, **kwargs)
         else:
-            result = _parse_claude(client.sdk_client, system=system, content=content, output_model=output_model)
+            result = _parse_claude(client.sdk_client, **kwargs)
     else:
-        result = _parse_claude(client, system=system, content=content, output_model=output_model)
+        result = _parse_claude(client, **kwargs)
     return repair_model_strings(result)

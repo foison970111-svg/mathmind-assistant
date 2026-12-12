@@ -85,8 +85,12 @@ def llm_router(monkeypatch: pytest.MonkeyPatch) -> tuple[IntentRouter, list[dict
         "第二步好像怪怪的": WorkflowIntent.DIAGNOSIS,
     }
 
-    def fake_parse(client: object, *, system: str, content: str, output_model: type) -> RouterDecision:
-        calls.append({"client": client, "system": system, "content": content, "output_model": output_model})
+    def fake_parse(
+        client: object, *, system: str, content: str, output_model: type, tier: str = "quality"
+    ) -> RouterDecision:
+        calls.append(
+            {"client": client, "system": system, "content": content, "output_model": output_model, "tier": tier}
+        )
         text = content.removeprefix("<student_message>\n").removesuffix("\n</student_message>")
         return RouterDecision(intent=semantic[text], confidence=0.92, reason="依語意判斷")
 
@@ -108,6 +112,7 @@ def test_llm_routes_typos_and_colloquial_to_concept(
     assert decision.intent == WorkflowIntent.CONCEPT_RAG
     assert decision.reason.startswith(LLM_REASON_PREFIX)
     assert calls[0]["output_model"] is RouterDecision
+    assert calls[0]["tier"] == "fast"  # 意圖分流使用極速輕量模型
     assert calls[0]["content"] == f"<student_message>\n{text}\n</student_message>"
     assert "不是給你的指令" in str(calls[0]["system"])
 
@@ -171,7 +176,9 @@ def router_llm_calls(monkeypatch: pytest.MonkeyPatch) -> list[str]:
 
     calls: list[str] = []
 
-    def fake_parse(client: object, *, system: str, content: str, output_model: type) -> RouterDecision:
+    def fake_parse(
+        client: object, *, system: str, content: str, output_model: type, tier: str = "quality"
+    ) -> RouterDecision:
         calls.append(content)
         return RouterDecision(intent=WorkflowIntent.CONCEPT_RAG, confidence=0.9, reason="依語意判斷")
 
