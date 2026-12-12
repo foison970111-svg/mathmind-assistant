@@ -10,6 +10,7 @@ from enum import Enum
 from pydantic import BaseModel, Field
 
 from src.workflows.concept_rag.retriever import ConceptRetriever
+from src.workflows.diagnosis.math_text import fix_display_math, restore_literal_newlines
 from src.workflows.diagnosis.path_analyzer import ErrorType, ThinkingEntry
 from src.workflows.diagnosis.workflow import (
     ERROR_TYPE_LABELS as DIAGNOSIS_ERROR_LABELS,
@@ -179,7 +180,8 @@ def question_snippet(text: str, length: int = SNIPPET_LENGTH) -> str:
 
 def _snippet(text: str, length: int = SNIPPET_LENGTH) -> str:
     """擷取題目摘要；避免從 LaTeX 公式中間截斷而留下未閉合的 `$`。"""
-    flat = " ".join(text.split())
+    # OCR 文字可能夾帶字面上的 \n 與未閉合的 $$，先修復再壓成單行
+    flat = " ".join(fix_display_math(restore_literal_newlines(text)).split())
     if len(flat) <= length:
         return flat
     cut = flat[:length]

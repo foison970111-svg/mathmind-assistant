@@ -40,7 +40,11 @@ from src.workflows.diagnosis.draft_correction import (
     mentions_recognition_error,
     parse_correction,
 )
-from src.workflows.diagnosis.math_text import normalize_math_display
+from src.workflows.diagnosis.math_text import (
+    fix_display_math,
+    normalize_math_display,
+    restore_literal_newlines,
+)
 from src.workflows.diagnosis.socratic_guard import ChatTurn, SocraticGuard, leaks_final_answer
 from src.workflows.diagnosis.workflow import DiagnosisPipelineResult, DiagnosisWorkflow, format_guidance_markdown
 from src.workflows.report.analytics import EMPTY_RECOMMENDATION, LearningPlan
@@ -740,6 +744,8 @@ def render_sidebar() -> OCRResult | None:
 def format_ocr_markdown(text: str) -> str:
     """OCR 文字逐行分段呈現：Markdown 會把單一換行併成同一段，因此改以空行分隔；行首標籤加粗。"""
     lines: list[str] = []
+    # 先還原字面上的 \n 並修復跨行／未閉合的 $$，否則逐行分段後公式會斷裂成紅字
+    text = fix_display_math(restore_literal_newlines(text))
     for raw_line in text.splitlines():
         line = raw_line.strip()
         if not line:

@@ -4,7 +4,8 @@
   與 SocraticGuard（防劇透比對前標準化）共用，確保兩邊對同一個算式產生一致的表示。
 - `space_inline_math()`：顯示前的行內公式正規化，避免 `$...$` 緊貼中文或全形標點而無法渲染。
 - `normalize_math_display()`：所有給學生看的文字在 `st.markdown()` 前的統一淨化
-  （修復 JSON 吃掉的反斜線 → 把裸露的 LaTeX 算式包進 `$...$` → 行內公式補空格）。
+  （修復 JSON 吃掉的反斜線 → 還原字面換行 → 修復未閉合的 `$$` → 把裸露的 LaTeX 算式包進 `$...$`
+  → 行內公式補空格）。
 """
 
 from __future__ import annotations
@@ -88,16 +89,99 @@ def _outside_inline(segment: str, transform: Callable[[str], str]) -> str:
     return "".join(parts)
 
 
+# 字面上的反斜線 + n（LLM／OCR 把換行雙重跳脫的結果）；前面不能是反斜線（雙反斜線是 LaTeX 換行）
+_LITERAL_NEWLINE = re.compile(r"(?<!\\)\\n([A-Za-z]*)")
+# 以 n 開頭的 LaTeX 指令（去掉首字母 n 後的剩餘部分），遇到時保留原樣、不當成換行
+_N_COMMAND_TAILS = frozenset(
+    {
+        "e", "eq", "eg", "u", "i", "abla", "ot", "otin", "exists", "leq", "geq", "less", "gtr", "mid",
+        "parallel", "subseteq", "supseteq", "sim", "cong", "leftarrow", "rightarrow", "Leftarrow",
+        "Rightarrow", "leftrightarrow", "Leftrightarrow", "earrow", "warrow", "atural", "ewline",
+        "olimits", "oindent", "ormalsize", "vdash", "prec", "succ",
+    }
+)
+# Markdown 硬換行：單一換行會被併成同一段，行尾兩個空白才會真的分行
+MARKDOWN_LINE_BREAK = "  \n"
+_DISPLAY_DELIMITER = "$$"
+
+
+def restore_literal_newlines(text: str, newline: str = "\n") -> str:
+    r"""把字面上的 `\n`（如 `\n(1)`、`\n$$`、`\n7.`）還原為真正的換行；`\neq`、`\nu`、`\nabla` 等指令不動。"""
+
+    def restore(match: re.Match[str]) -> str:
+        letters = match.group(1)
+        if letters in _N_COMMAND_TAILS:
+            return match.group()
+        return newline + letters
+
+    return _LITERAL_NEWLINE.sub(restore, text)
+
+
+def _is_pure_opener(line: str) -> bool:
+    """該行最後一個 `$$` 之後沒有內容（如 `$$` 或 `令 $$`），代表區塊公式從下一行開始。"""
+    return line.rstrip().endswith(_DISPLAY_DELIMITER)
+
+
+def _close_unpaired_line(line: str) -> str:
+    """單行內有不成對的 `$$`：成對的區塊保留，落單的 `$$...` 改為行內公式 `$...$`。"""
+    pieces = line.split(_DISPLAY_DELIMITER)
+    prefix = _DISPLAY_DELIMITER.join(pieces[:-1])
+    tail = pieces[-1]
+    core = tail.strip()
+    if not core:
+        return prefix.rstrip()
+    if "$" in core:
+        return prefix + tail
+    leading = tail[: len(tail) - len(tail.lstrip())]
+    trailing = tail[len(tail.rstrip()) :]  # 保留行尾的 Markdown 硬換行空白
+    return f"{prefix}{leading}${core}${trailing}"
+
+
+def fix_display_math(text: str) -> str:
+    """修復不成對的 `$$` 區塊公式，避免 KaTeX 因缺少結尾 `$$` 而整段變紅字。
+
+    - 跨行但成對的區塊（`$$` 位於行尾、於後面某行閉合）合併為單行 `$$ ... $$`；
+    - 其餘落單的 `$$...`（如行首 `$$= 3x - 1 + 4x` 卻沒有結尾）轉為成對的行內公式 `$...$`。
+    """
+    if _DISPLAY_DELIMITER not in text:
+        return text
+    lines = text.split("\n")
+    out: list[str] = []
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        if line.count(_DISPLAY_DELIMITER) % 2 == 0:
+            out.append(line)
+            i += 1
+            continue
+        closing = next(
+            (k for k in range(i + 1, len(lines)) if lines[k].count(_DISPLAY_DELIMITER) % 2 == 1),
+            None,
+        )
+        if closing is not None and _is_pure_opener(line):
+            merged = " ".join(part.strip() for part in lines[i : closing + 1] if part.strip())
+            out.append(_close_unpaired_line(merged) if merged.count(_DISPLAY_DELIMITER) % 2 else merged)
+            i = closing + 1
+            continue
+        out.append(_close_unpaired_line(line))
+        i += 1
+    return "\n".join(out)
+
+
 def normalize_math_display(text: str) -> str:
     """給學生看的文字在 `st.markdown()` 前的統一淨化（只影響顯示，不改動原始資料；可重複套用）。
 
     1. 還原 JSON 吃掉的反斜線（`\\x0crac` → `\\frac`、`\\x09imes` → `\\times`）與裸露的 `rac{..}{..}`；
-    2. `$...$` 外裸露的 LaTeX 算式片段（如 `\\frac{1}{2} x^2`）包進 `$...$`；
-    3. 行內公式與中文字／全形標點之間補半形空格（`space_inline_math()`）。
+    2. 字面上的反斜線 + n 還原為 Markdown 硬換行（`restore_literal_newlines()`）；
+    3. 不成對的 `$$` 改為行內公式、跨行區塊合併為單行（`fix_display_math()`）；
+    4. `$...$` 外裸露的 LaTeX 算式片段（如 `\\frac{1}{2} x^2`）包進 `$...$`；
+    5. 行內公式與中文字／全形標點之間補半形空格（`space_inline_math()`）。
     """
     if not text:
         return text
     text = repair_latex_escapes(text)
+    text = restore_literal_newlines(text, MARKDOWN_LINE_BREAK)
+    text = fix_display_math(text)
     text = _outside_math(text, _wrap_bare_latex)
     return space_inline_math(text)
 

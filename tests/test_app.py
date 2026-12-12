@@ -1269,6 +1269,44 @@ def test_history_expander_shows_question_and_draft(report_db: Path) -> None:
     assert "**草稿算式**： $4x = y^2 - 2y + 9$" in contents  # 顯示時行內公式與全形標點留空格
 
 
+BROKEN_OCR_TEXT = r"題目：化簡\n(1) A - 2B\n$$= 3x - 1 + 4x\n7. 求值"
+
+
+def assert_no_red_math(text: str) -> None:
+    """字面 \\n 或不成對的 $$ 會讓 KaTeX 把整段渲染成紅字。"""
+    assert "\\n(" not in text and "\\n$" not in text and "\\n7" not in text, text
+    for line in text.split("\n"):
+        assert line.count("$$") % 2 == 0, line
+    assert text.count("$") % 2 == 0, text
+
+
+def test_sidebar_ocr_preview_fixes_literal_newlines_and_unclosed_block(
+    uploaded_image: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    broken = OCRResult(latex_text=BROKEN_OCR_TEXT, has_handwritten_draft=True, confidence=0.8)
+    monkeypatch.setattr(OCREngine, "_mock_result", staticmethod(lambda: broken))
+    at = start_app()
+
+    preview = ocr_panel(at).markdown[0].value
+    assert_no_red_math(preview)
+    assert preview == "**題目：**化簡\n\n(1) A - 2B\n\n$= 3x - 1 + 4x$\n\n7. 求值"
+
+
+def test_history_shows_ocr_text_without_red_math(report_db: Path) -> None:
+    ReportWorkflow(db_path=str(report_db)).archive_and_report(
+        BROKEN_OCR_TEXT, "calculation_error", "definition_driven", draft_latex=BROKEN_OCR_TEXT
+    )
+    at = start_app()
+    at.sidebar.button(key="view_report").click().run()
+
+    (label,) = history_labels(at)
+    assert_no_red_math(label)
+    record = next(e for e in at.main.expander if e.label.startswith("#1"))
+    for markdown in record.markdown[:2]:
+        assert_no_red_math(markdown.value)
+        assert "$= 3x - 1 + 4x$" in markdown.value
+
+
 def test_history_filters(report_db: Path) -> None:
     seed_mixed_records(report_db)
     at = start_app()
