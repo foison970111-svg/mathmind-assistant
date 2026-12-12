@@ -11,6 +11,7 @@ from pydantic import BaseModel
 from streamlit.delta_generator import DeltaGenerator
 
 from src.core.intent_router import IntentRouter, RouterDecision, WorkflowIntent
+from src.core.llm_client import has_api_key
 from src.core.ocr_engine import OCREngine, OCRResult
 from src.workflows.concept_rag.workflow import ConceptRAGWorkflow
 from src.workflows.diagnosis.draft_correction import (
@@ -197,7 +198,7 @@ def get_concept_workflow() -> ConceptRAGWorkflow:
 
 @st.cache_resource
 def get_socratic_guard() -> SocraticGuard:
-    # 有 ANTHROPIC_API_KEY 時由 Claude 進行多輪追問，否則使用 Mock 回覆
+    # 有 GEMINI_API_KEY / ANTHROPIC_API_KEY 時由 LLM 進行多輪追問與自由對話，否則使用 Mock 回覆
     return SocraticGuard()
 
 
@@ -987,6 +988,27 @@ def run_followup(user_text: str, problem: ActiveProblem, correction_note: str | 
     }
 
 
+def run_free_chat(user_text: str, debug: str) -> dict[str, object]:
+    """尚無討論中的題目時的一般對話：有 API Key 就交給 LLM 自然引導回覆。
+
+    僅在完全沒有 API Key（離線保底），或所有備援模型皆失敗時，才退回預設打招呼文字。
+    """
+    fallback: dict[str, object] = {
+        "role": "assistant",
+        "content": DEFAULT_RESPONSES[WorkflowIntent.GENERAL_CHAT],
+        "debug": debug,
+    }
+    if not has_api_key():
+        fallback["debug"] = f"{debug} | 📴 離線保底：未設定 API Key"
+        return fallback
+    with st.spinner("正在思考..."):
+        response = get_socratic_guard().free_chat(recent_chat_history(), user_text)
+    if response is None:
+        fallback["debug"] = f"{debug} | ⚠️ LLM 暫時無法回覆，改用預設招呼"
+        return fallback
+    return {"role": "assistant", "content": response.reply, "debug": f"{debug} | 💬 LLM 自由對話"}
+
+
 def correct_problem(problem: ActiveProblem, correction: DraftCorrection) -> ActiveProblem | None:
     """把更正套用到討論中的題目；找不到要改的片段時回傳 None。
 
@@ -1200,6 +1222,9 @@ def handle_input(user_text: str, ocr_result: OCRResult | None) -> None:
     elif decision.intent == WorkflowIntent.CONCEPT_RAG:
         # 對話框直接詢問觀念：以學生的提問作為題目（非草稿）
         reply = run_concept(ConceptQuery(query_text=user_text))
+    elif decision.intent == WorkflowIntent.GENERAL_CHAT:
+        # 尚無討論中的題目：有 API Key 時由 LLM 針對輸入引導，否則退回預設招呼
+        reply = run_free_chat(user_text, debug)
 
     st.session_state.messages.append({"role": "user", "content": user_text})
     st.session_state.messages.append(reply)

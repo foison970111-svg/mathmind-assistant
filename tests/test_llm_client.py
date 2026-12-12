@@ -35,7 +35,8 @@ def test_create_client_reads_anthropic_api_key(monkeypatch: pytest.MonkeyPatch) 
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test")
     client = create_client()
     assert client is not None
-    assert client.api_key == "sk-ant-test"
+    assert client.provider == "claude"
+    assert client.sdk_client.api_key == "sk-ant-test"
 
 
 def test_components_fall_back_to_mock_without_key() -> None:
