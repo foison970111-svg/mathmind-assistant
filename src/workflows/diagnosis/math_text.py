@@ -3,17 +3,23 @@
 - `latex_to_plain()`：將 LaTeX 轉為 SymPy 風格的純文字算式，供 SymPyVerifier（解析前清洗）
   與 SocraticGuard（防劇透比對前標準化）共用，確保兩邊對同一個算式產生一致的表示。
 - `space_inline_math()`：顯示前的行內公式正規化，避免 `$...$` 緊貼中文或全形標點而無法渲染。
+- `normalize_math_display()`：所有給學生看的文字在 `st.markdown()` 前的統一淨化
+  （修復 JSON 吃掉的反斜線 → 把裸露的 LaTeX 算式包進 `$...$` → 行內公式補空格）。
 """
 
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
+
+from src.core.latex_repair import LATEX_JSON_ESCAPE_RULE, repair_latex_escapes
 
 # 給 LLM 的輸出規範：與 space_inline_math() 搭配，從源頭減少緊貼的情形
 INLINE_MATH_SPACING_RULE = (
     "行內 $...$ 公式與中文字或全形標點之間請留一個半形空格，"
     "例如「題目給的是 $\\frac{dp}{dt}$ ，不是 $\\frac{dx}{dt}$ 」，否則公式可能無法正確顯示。"
-)
+    "所有數學符號與算式（如 $\\frac{1}{2} x^2$ 、 $\\int$ 、 $x^2$ ）都必須用 $...$ 包裹，不可裸露在文字中。"
+) + LATEX_JSON_ESCAPE_RULE
 
 # 區塊公式與行內公式；行內公式內可含跳脫字元（如 \$、\{），且不跨行
 _DISPLAY_MATH = re.compile(r"\$\$.*?\$\$", re.DOTALL)
@@ -36,6 +42,64 @@ def space_inline_math(text: str) -> str:
         last = block.end()
     parts.append(_space_inline_segment(text[last:]))
     return "".join(parts)
+
+
+# 數學片段可用的半形字元（不含 $、*、|，避免吃到 Markdown 粗體或表格）
+_MATH_RUN = re.compile(r"[A-Za-z0-9\\{}^_+\-/=()\[\].,<>!' \t]+")
+_LATEX_COMMAND = re.compile(r"\\[a-zA-Z]+")
+_TRIM_CHARS = " \t.,"
+
+
+def _wrap_bare_latex(segment: str) -> str:
+    """把 `$...$` 外裸露、含 LaTeX 指令的算式片段（如 `\\frac{1}{2} x^2`）包進 `$...$`。"""
+
+    def wrap(match: re.Match[str]) -> str:
+        run = match.group()
+        if not _LATEX_COMMAND.search(run):
+            return run
+        core = run.strip(_TRIM_CHARS)
+        start = run.index(core)
+        end = start + len(core)
+        return f"{run[:start]}${core}${run[end:]}"
+
+    return _MATH_RUN.sub(wrap, segment)
+
+
+def _outside_math(text: str, transform: Callable[[str], str]) -> str:
+    """只對 `$$...$$` 與行內 `$...$` 以外的文字套用 transform（公式內部不動）。"""
+    parts: list[str] = []
+    last = 0
+    for block in _DISPLAY_MATH.finditer(text):
+        parts.append(_outside_inline(text[last : block.start()], transform))
+        parts.append(block.group())
+        last = block.end()
+    parts.append(_outside_inline(text[last:], transform))
+    return "".join(parts)
+
+
+def _outside_inline(segment: str, transform: Callable[[str], str]) -> str:
+    parts: list[str] = []
+    last = 0
+    for match in _INLINE_MATH.finditer(segment):
+        parts.append(transform(segment[last : match.start()]))
+        parts.append(match.group())
+        last = match.end()
+    parts.append(transform(segment[last:]))
+    return "".join(parts)
+
+
+def normalize_math_display(text: str) -> str:
+    """給學生看的文字在 `st.markdown()` 前的統一淨化（只影響顯示，不改動原始資料；可重複套用）。
+
+    1. 還原 JSON 吃掉的反斜線（`\\x0crac` → `\\frac`、`\\x09imes` → `\\times`）與裸露的 `rac{..}{..}`；
+    2. `$...$` 外裸露的 LaTeX 算式片段（如 `\\frac{1}{2} x^2`）包進 `$...$`；
+    3. 行內公式與中文字／全形標點之間補半形空格（`space_inline_math()`）。
+    """
+    if not text:
+        return text
+    text = repair_latex_escapes(text)
+    text = _outside_math(text, _wrap_bare_latex)
+    return space_inline_math(text)
 
 
 def _space_inline_segment(segment: str) -> str:

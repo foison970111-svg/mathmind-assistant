@@ -4,6 +4,7 @@ from typing import Any
 
 import pytest
 
+from src.core.latex_repair import LATEX_JSON_ESCAPE_RULE
 from src.core.llm_client import CLAUDE_MODEL, FALLBACK_BETA, LLMResponseError, create_client, parse_structured
 from src.core.ocr_engine import OCR_SYSTEM_PROMPT, OCREngine, OCRResult, detect_media_type
 from src.workflows.diagnosis.path_analyzer import ErrorType, PathAnalyzer, PathDiagnosis, ThinkingEntry
@@ -118,10 +119,14 @@ def test_ocr_prompt_requires_faithful_transcription(requirement: str) -> None:
 
 
 def test_ocr_prompt_has_valid_latex_escapes() -> None:
-    """一般字串中的 `\\\\` 須正確轉成單一反斜線，模型看到的是 `\\log`、`\\int`。"""
+    """一般字串中的 `\\\\` 須正確轉成單一反斜線，模型看到的是 `\\log`、`\\int`。
+
+    例外：結尾的 JSON 跳脫規範（LATEX_JSON_ESCAPE_RULE）刻意示範雙反斜線 `\\\\frac`，不列入檢查。
+    """
     assert r"\log_2 x" in OCR_SYSTEM_PROMPT
     assert r"\int_0^1" in OCR_SYSTEM_PROMPT
-    assert "\\\\" not in OCR_SYSTEM_PROMPT
+    assert LATEX_JSON_ESCAPE_RULE in OCR_SYSTEM_PROMPT
+    assert "\\\\" not in OCR_SYSTEM_PROMPT.replace(LATEX_JSON_ESCAPE_RULE, "")
 
 
 def test_ocr_vision_request_uses_faithful_prompt() -> None:

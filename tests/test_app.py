@@ -24,7 +24,7 @@ from src.core.ocr_engine import OCREngine, OCRResult
 from src.workflows.concept_rag.workflow import ConceptRAGWorkflow
 from src.workflows.diagnosis import socratic_guard
 from src.workflows.diagnosis.draft_correction import CorrectionInterpreter, InterpretedCorrection
-from src.workflows.diagnosis.math_text import space_inline_math
+from src.workflows.diagnosis.math_text import normalize_math_display, space_inline_math
 from src.workflows.diagnosis.socratic_guard import FollowupResponse, SocraticGuard, leaks_final_answer
 from src.workflows.report.analytics import EMPTY_RECOMMENDATION
 from src.workflows.diagnosis.workflow import DiagnosisWorkflow
@@ -371,7 +371,7 @@ def test_sidebar_shows_ocr_result_line_by_line_with_summary() -> None:
     panel = ocr_panel(at)
 
     assert panel.proto.expanded  # 預設展開，上傳後直接看到排版結果
-    assert [m.value for m in panel.markdown] == [format_ocr_markdown(MOCK_OCR)]
+    assert [m.value for m in panel.markdown] == [normalize_math_display(format_ocr_markdown(MOCK_OCR))]
     assert "**題目：**" in panel.markdown[0].value
     assert "\n\n**學生草稿：**" in panel.markdown[0].value  # 題目與草稿分行，不擠在一起
     assert [c.value for c in panel.caption] == ["含手寫草稿：是｜信心：85%"]
@@ -460,7 +460,7 @@ def test_image_correction_updates_ocr_and_archive(
     assert not at.exception
     corrected = MOCK_OCR.replace("4x - 8", "4x - 7")
     panel = ocr_panel(at)
-    assert [m.value for m in panel.markdown] == [format_ocr_markdown(corrected)]  # 側欄改顯示更正後內容
+    assert [m.value for m in panel.markdown] == [normalize_math_display(format_ocr_markdown(corrected))]  # 側欄改顯示更正後內容
     assert "✏️ 已套用你在對話中的更正" in [c.value for c in panel.caption]
     assert at.session_state["active_problem"].question_latex == corrected
 
@@ -482,7 +482,7 @@ def test_image_correction_does_not_carry_over_to_new_image(switchable_image: dic
     switchable_image["bytes"] = png_bytes("black")
     at.run()
 
-    assert ocr_panel(at).markdown[0].value == format_ocr_markdown(MOCK_OCR)
+    assert ocr_panel(at).markdown[0].value == normalize_math_display(format_ocr_markdown(MOCK_OCR))
     assert "✏️ 已套用你在對話中的更正" not in [c.value for c in ocr_panel(at).caption]
 
 
@@ -588,7 +588,7 @@ def test_colloquial_correction_after_diagnosis_uses_corrected_draft(
     assert followup["correction_note"] == CHANGE_SUMMARY
 
     # 側欄顯示更正後內容
-    assert ocr_panel(at).markdown[0].value == format_ocr_markdown(CALC_CORRECTED)
+    assert ocr_panel(at).markdown[0].value == normalize_math_display(format_ocr_markdown(CALC_CORRECTED))
 
     # 歸檔以更正後內容重新診斷並寫入，不含原本辨識錯的項
     at.button(key="action_report").click().run()
@@ -625,7 +625,7 @@ def test_colloquial_correction_without_key_asks_instead_of_diagnosing(
     assert len(diagnosis_calls) == 1
     assert "把 A 改成 B" in last_assistant_text(at)
     assert at.main.caption[-1].value == "✏️ 更正未套用｜找不到要修改的片段"
-    assert ocr_panel(at).markdown[0].value == format_ocr_markdown(CALC_OCR.latex_text)
+    assert ocr_panel(at).markdown[0].value == normalize_math_display(format_ocr_markdown(CALC_OCR.latex_text))
 
 
 @pytest.mark.usefixtures("calc_image")
@@ -1265,7 +1265,7 @@ def test_history_expander_shows_question_and_draft(report_db: Path) -> None:
     first = next(e for e in at.main.expander if e.label.startswith("#1"))
     contents = [m.value for m in first.markdown]
     assert "**題目**：求拋物線 $(y-1)^2 = 4(x-2)$ 的焦點" in contents
-    assert "**草稿算式**：$4x = y^2 - 2y + 9$" in contents
+    assert "**草稿算式**： $4x = y^2 - 2y + 9$" in contents  # 顯示時行內公式與全形標點留空格
 
 
 def test_history_filters(report_db: Path) -> None:

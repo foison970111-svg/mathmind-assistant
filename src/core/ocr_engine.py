@@ -13,6 +13,7 @@ import base64
 
 from pydantic import BaseModel, Field
 
+from src.core.latex_repair import LATEX_JSON_ESCAPE_RULE
 from src.core.llm_client import create_client, parse_structured
 
 OCR_SYSTEM_PROMPT = """你是一個專業的數學 OCR 辨識器，負責把題目與學生手寫草稿逐字轉成文字與 LaTeX。
@@ -37,7 +38,9 @@ OCR_SYSTEM_PROMPT = """你是一個專業的數學 OCR 辨識器，負責把題�
 輸出欄位：
 1. latex_text：題目與手寫草稿的完整轉錄（文字保留原文，數學式用 LaTeX，行內用 $...$）。
 2. has_handwritten_draft：圖像中是否包含學生的手寫解題草稿過程。
-3. confidence：你對轉錄正確性的信心分數（0~1）。"""
+3. confidence：你對轉錄正確性的信心分數（0~1）。
+
+""" + LATEX_JSON_ESCAPE_RULE
 
 # 依檔頭判斷圖片格式（Claude 需要正確的 media_type）
 _IMAGE_SIGNATURES: dict[bytes, str] = {

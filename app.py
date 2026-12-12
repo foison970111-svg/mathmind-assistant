@@ -29,7 +29,7 @@ from src.workflows.diagnosis.draft_correction import (
     mentions_recognition_error,
     parse_correction,
 )
-from src.workflows.diagnosis.math_text import space_inline_math
+from src.workflows.diagnosis.math_text import normalize_math_display
 from src.workflows.diagnosis.socratic_guard import ChatTurn, SocraticGuard, leaks_final_answer
 from src.workflows.diagnosis.workflow import DiagnosisPipelineResult, DiagnosisWorkflow, format_guidance_markdown
 from src.workflows.report.analytics import EMPTY_RECOMMENDATION, LearningPlan
@@ -379,7 +379,7 @@ def render_sidebar() -> OCRResult | None:
 
         mode = "Mock" if get_ocr_engine().is_mock else "Claude Vision"
         with st.expander(f"🔍 OCR 辨識結果 ({mode})", expanded=True):
-            st.markdown(format_ocr_markdown(result.latex_text))
+            st.markdown(normalize_math_display(format_ocr_markdown(result.latex_text)))
             if corrected is not None and corrected[0] == st.session_state.ocr_image_hash:
                 st.caption("✏️ 已套用你在對話中的更正")
             st.caption(format_ocr_summary(result))
@@ -605,9 +605,9 @@ def render_practice_banner() -> None:
     total = len(session.practice_set.questions)
     with st.container(border=True):
         st.markdown(f"**📝 目前正在作答相似題（{session.index + 1}/{total}）｜{question.title}**")
-        st.markdown(space_inline_math(question.prompt))
-        st.caption(space_inline_math(f"🧭 建議策略：{question.strategy}"))
-        st.caption(space_inline_math(f"💡 提示：{question.hint}"))
+        st.markdown(normalize_math_display(question.prompt))
+        st.caption(normalize_math_display(f"🧭 建議策略：{question.strategy}"))
+        st.caption(normalize_math_display(f"💡 提示：{question.hint}"))
 
         # ① 先選錯因 → ② 再選單元：判斷題用來作答；任何題目都可用來生成新的組合練習題
         unit_options = list(dict.fromkeys([*question.unit_choices, *MATH_UNITS]))
@@ -836,7 +836,7 @@ def render_report_dashboard() -> None:
 
     st.subheader("💡 個人化補強建議")
     render_status(statuses["recommendations"])
-    st.markdown("\n".join(f"- {rec}" for rec in summary.study_recommendations))
+    st.markdown(normalize_math_display("\n".join(f"- {rec}" for rec in summary.study_recommendations)))
 
     if summary.learning_plan is not None:
         render_learning_plan(summary.learning_plan, statuses["learning_plan"])
@@ -880,17 +880,19 @@ def render_learning_plan(plan: LearningPlan, status: SectionStatus) -> None:
     """整體學習建議：優勢與卡點對照，以及不同解題情境下的優先著手順序。"""
     st.subheader("🧭 整體學習建議與優先著手策略")
     render_status(status)
-    st.markdown(plan.overall)
+    st.markdown(normalize_math_display(plan.overall))
 
     strength_col, blocker_col = st.columns(2)
     strengths = "\n".join(f"- {item}" for item in plan.strengths) or "- 目前四大錯因都有紀錄，持續累積後再比較"
-    strength_col.markdown(f"**💪 相對優勢**\n\n{strengths}")
-    blocker_col.markdown("**🚧 主要卡點**\n\n" + "\n".join(f"- {item}" for item in plan.blockers))
+    strength_col.markdown(normalize_math_display(f"**💪 相對優勢**\n\n{strengths}"))
+    blocker_col.markdown(
+        normalize_math_display("**🚧 主要卡點**\n\n" + "\n".join(f"- {item}" for item in plan.blockers))
+    )
 
     steps = "\n".join(
         f"{i}. **{step.situation}**：{step.action}（{step.reason}）" for i, step in enumerate(plan.priorities, 1)
     )
-    st.markdown(f"**🪜 不同解題情境的優先著手順序**\n\n{steps}")
+    st.markdown(normalize_math_display(f"**🪜 不同解題情境的優先著手順序**\n\n{steps}"))
 
 
 def render_practice_set(practice_set: PracticeSet, statuses: dict[str, SectionStatus]) -> None:
@@ -904,9 +906,9 @@ def render_practice_set(practice_set: PracticeSet, statuses: dict[str, SectionSt
         with st.container(border=True):
             st.markdown(f"**{question.title}**")
             render_status(statuses[f"practice_{question.number}"])
-            st.markdown(question.prompt)
-            st.markdown(f"🧭 **建議切入策略**：{question.strategy}")
-            st.markdown(f"💡 **提示**：{question.hint}")
+            st.markdown(normalize_math_display(question.prompt))
+            st.markdown(normalize_math_display(f"🧭 **建議切入策略**：{question.strategy}"))
+            st.markdown(normalize_math_display(f"💡 **提示**：{question.hint}"))
             if question.kind == "error_unit_combo":
                 st.caption(
                     f"作答方式：先選錯因（{'、'.join(question.error_choices)}），"
@@ -960,10 +962,10 @@ def render_record_history(records: list[MistakeRecord]) -> None:
     for record in filtered:
         label = f"#{record.id}｜{record.concept_category}｜{record.error_type}｜{question_snippet(record.question_text)}"
         with st.expander(label):
-            st.markdown(f"**題目**：{record.question_text}")
+            st.markdown(normalize_math_display(f"**題目**：{record.question_text}"))
             if record.draft_latex:
-                st.markdown(f"**草稿算式**：{record.draft_latex}")
-            st.caption(f"建議切入點：{record.strategy_used}｜歸檔時間：{record.created_at}（UTC）")
+                st.markdown(normalize_math_display(f"**草稿算式**：{record.draft_latex}"))
+            st.caption(normalize_math_display(f"建議切入點：{record.strategy_used}｜歸檔時間：{record.created_at}（UTC）"))
 
 
 def render_count_chart(title: str, label: str, counts: dict[str, int]) -> None:
@@ -1203,8 +1205,8 @@ def handle_test_case(case: DiagnosisTestCase) -> None:
 def render_history() -> None:
     for i, msg in enumerate(st.session_state.messages):
         with st.chat_message(msg["role"]):
-            # 行內 $...$ 緊貼中文或全形標點時無法渲染，顯示前先補空格（不改動原始訊息內容）
-            st.markdown(space_inline_math(msg["content"]))
+            # 顯示前統一淨化：修復 JSON 吃掉的反斜線、包裹裸露算式、行內公式補空格（不改動原始訊息內容）
+            st.markdown(normalize_math_display(msg["content"]))
             if msg.get("debug"):
                 st.caption(msg["debug"])
             if msg.get("goto_report"):

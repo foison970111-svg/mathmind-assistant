@@ -22,6 +22,8 @@ from typing import Any, Literal, TypeVar
 from dotenv import load_dotenv
 from pydantic import BaseModel
 
+from src.core.latex_repair import repair_model_strings
+
 load_dotenv()
 
 logger = logging.getLogger(__name__)
@@ -219,9 +221,14 @@ def parse_structured(
     """依 client 廠商自動呼叫 Gemini 或 Claude，並驗證 Pydantic 結構化輸出。
 
     為向下相容，也接受未包裝的 Anthropic SDK client（直接視為 Claude）。
+    回傳前一律修復被 JSON 控制字元吃掉的 LaTeX 反斜線（如 `rac` → `rac`），
+    讓 Guardrail 比對與畫面顯示都拿到正確的算式。
     """
     if isinstance(client, DualLLMClient):
         if client.provider == "gemini":
-            return _parse_gemini(client, system=system, content=content, output_model=output_model)
-        return _parse_claude(client.sdk_client, system=system, content=content, output_model=output_model)
-    return _parse_claude(client, system=system, content=content, output_model=output_model)
+            result = _parse_gemini(client, system=system, content=content, output_model=output_model)
+        else:
+            result = _parse_claude(client.sdk_client, system=system, content=content, output_model=output_model)
+    else:
+        result = _parse_claude(client, system=system, content=content, output_model=output_model)
+    return repair_model_strings(result)
