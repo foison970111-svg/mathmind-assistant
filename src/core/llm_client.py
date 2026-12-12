@@ -8,7 +8,7 @@
 
 任務分級（`tier`）：`quality`（預設，教學互動與診斷）用高品質主力模型；`fast`（意圖分流）用輕量模型。
 
-Gemini 穩定度：預設關閉內部思考（thinking_budget=0，模型不支援時自動忽略）；單次呼叫逾時 25 秒；遇到暫時性錯誤（429 / 5xx / 逾時 / 連線失敗）或模型不存在（404）時，
+Gemini 穩定度：quality 級關閉內部思考（thinking_budget=0，模型回 400 時自動移除該設定）；單次呼叫逾時 25 秒；遇到暫時性錯誤（429 / 5xx / 逾時 / 連線失敗）或模型不存在（404）時，
 不對同一顆模型重試，0.1 秒後立即切換下一顆候補；候補全數暫時失敗且設有 `ANTHROPIC_API_KEY` 時，
 由 Claude 跨廠牌接手；仍失敗才拋出 `LLMResponseError`。
 """
@@ -57,8 +57,9 @@ GEMINI_TIMEOUT_SECONDS = 25.0
 GEMINI_RETRY_DELAY_SECONDS = 0.1
 CLAUDE_FALLBACK_TIMEOUT_SECONDS = 60.0  # 跨廠牌接手時的 Claude 呼叫上限（結構化長輸出需要較長時間）
 
-# 關閉內部思考：避免 gemini-3.5-flash 在尖峰時段思考過久而觸發 504 DEADLINE_EXCEEDED。
-# 不支援此設定的模型（回傳 400）會自動改用不帶 thinking_config 的請求，並記住以免下次再浪費一次呼叫。
+# 關閉內部思考（僅 quality 級）：避免 gemini-3.5-flash 在尖峰時段思考過久而觸發 504 DEADLINE_EXCEEDED。
+# fast 級（lite 模型）不附加 thinking_config，避免 400 INVALID_ARGUMENT。
+# quality 級中不支援此設定的模型（回傳 400）會自動改用不帶 thinking_config 的請求，並記住以免下次再浪費一次呼叫。
 GEMINI_THINKING_BUDGET = 0
 _THINKING_UNSUPPORTED_MODELS: set[str] = set()
 
@@ -227,24 +228,47 @@ def _gemini_config(system: str, output_model: type[BaseModel], *, with_thinking_
     )
 
 
-def _is_thinking_config_rejected(exc: BaseException) -> bool:
-    """模型不支援 thinking_budget 設定時，API 回 400 且訊息提到 thinking。"""
-    return _status_code(exc) == 400 and "thinking" in str(exc).lower()
+def _is_bad_request(exc: BaseException) -> bool:
+    """400 INVALID_ARGUMENT。模型不支援 thinking_budget 時，訊息可能只是通用的
+    'Request contains an invalid argument.'，不一定提到 thinking。"""
+    return _status_code(exc) == 400
 
 
-def _generate_gemini(client: DualLLMClient, model: str, contents: list[Any], system: str, output_model: type[T]) -> Any:
-    """呼叫單一 Gemini 模型；預設關閉內部思考，模型不支援時安全忽略該設定（同一顆模型改用一般請求）。"""
+def _generate_gemini(
+    client: DualLLMClient,
+    model: str,
+    contents: list[Any],
+    system: str,
+    output_model: type[T],
+    *,
+    disable_thinking: bool,
+) -> Any:
+    """呼叫單一 Gemini 模型。
+
+    disable_thinking=True（quality 級）時附上 thinking_budget=0；若模型回 400，視為不支援該設定：
+    同一顆模型立即（不等待）改用不帶 thinking_config 的請求重試一次。重試成功（或改遇到非 400 錯誤）
+    才記住該模型不支援；重試仍是 400 代表請求本身有問題，不記住、照常拋出。
+    """
     generate = client.sdk_client.models.generate_content
-    if model not in _THINKING_UNSUPPORTED_MODELS:
-        config = _gemini_config(system, output_model, with_thinking_budget=True)
-        try:
-            return generate(model=model, contents=contents, config=config)
-        except Exception as exc:
-            if not _is_thinking_config_rejected(exc):
-                raise
-            logger.warning("Gemini 模型 %s 不支援 thinking_budget，改用預設思考設定：%s", model, exc)
-            _THINKING_UNSUPPORTED_MODELS.add(model)
-    return generate(model=model, contents=contents, config=_gemini_config(system, output_model, with_thinking_budget=False))
+    plain_config = _gemini_config(system, output_model, with_thinking_budget=False)
+    if not disable_thinking or model in _THINKING_UNSUPPORTED_MODELS:
+        return generate(model=model, contents=contents, config=plain_config)
+
+    try:
+        return generate(model=model, contents=contents, config=_gemini_config(system, output_model, with_thinking_budget=True))
+    except Exception as exc:
+        if not _is_bad_request(exc):
+            raise
+        logger.warning("Gemini 模型 %s 拒絕 thinking_budget（400），移除 thinking_config 後重試：%s", model, exc)
+
+    try:
+        response = generate(model=model, contents=contents, config=plain_config)
+    except Exception as retry_exc:
+        if not _is_bad_request(retry_exc):
+            _THINKING_UNSUPPORTED_MODELS.add(model)  # 400 確實來自 thinking_config；這次是別的錯誤（如 503）
+        raise
+    _THINKING_UNSUPPORTED_MODELS.add(model)
+    return response
 
 
 def _parse_gemini(
@@ -263,7 +287,9 @@ def _parse_gemini(
         if index > 0:
             _backoff(GEMINI_RETRY_DELAY_SECONDS)  # 不對同一顆模型重試，0.1 秒後直接換下一顆
         try:
-            response = _generate_gemini(client, model, gemini_contents, system, output_model)
+            response = _generate_gemini(
+                client, model, gemini_contents, system, output_model, disable_thinking=tier == "quality"
+            )
         except Exception as exc:
             if not is_retryable_gemini_error(exc):
                 raise LLMResponseError(f"Gemini API 呼叫失敗（{model}）：{exc}") from exc

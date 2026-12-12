@@ -260,7 +260,7 @@ def test_teaching_workflows_use_default_quality_tier() -> None:
         assert 'tier="fast"' not in inspect.getsource(module), module.__name__
 
 
-# ---------- 關閉內部思考（thinking_budget=0），避免尖峰 504 ----------
+# ---------- 關閉內部思考（僅 quality 級 thinking_budget=0），避免尖峰 504 ----------
 
 
 @pytest.fixture
@@ -271,17 +271,16 @@ def thinking_support(monkeypatch: pytest.MonkeyPatch) -> set[str]:
     return unsupported
 
 
-def thinking_rejected() -> genai_errors.APIError:
-    return genai_errors.ClientError(
-        400, {"error": {"code": 400, "message": "Thinking budget is not supported for this model.", "status": "INVALID_ARGUMENT"}}
-    )
+def invalid_argument(message: str = "Request contains an invalid argument.") -> genai_errors.APIError:
+    """API 實際回傳的通用 400：訊息不一定提到 thinking。"""
+    return genai_errors.ClientError(400, {"error": {"code": 400, "message": message, "status": "INVALID_ARGUMENT"}})
 
 
 def test_quality_order_is_kept() -> None:
     assert gemini_models() == ["gemini-3.5-flash", "gemini-3.5-flash-lite"]
 
 
-def test_gemini_request_disables_thinking(thinking_support: set[str]) -> None:
+def test_quality_tier_disables_thinking(thinking_support: set[str]) -> None:
     client, fake = gemini([OK])
     parse_structured(client, system="s", content="c", output_model=Answer)
 
@@ -289,16 +288,23 @@ def test_gemini_request_disables_thinking(thinking_support: set[str]) -> None:
     assert thinking is not None and thinking.thinking_budget == 0
 
 
-@pytest.mark.parametrize("tier", ["quality", "fast"])
-def test_thinking_disabled_for_every_tier(thinking_support: set[str], tier: str) -> None:
+def test_fast_tier_sends_no_thinking_config(thinking_support: set[str]) -> None:
+    """fast 級（gemini-3.5-flash-lite）不附加 thinking_config，避免 400 INVALID_ARGUMENT。"""
     client, fake = gemini([OK])
-    parse_structured(client, system="s", content="c", output_model=Answer, tier=tier)  # type: ignore[arg-type]
-    assert fake.calls[0]["config"].thinking_config.thinking_budget == 0
+    parse_structured(client, system="s", content="c", output_model=Answer, tier="fast")
+
+    assert fake.models_called == ["gemini-3.5-flash-lite"]
+    assert fake.calls[0]["config"].thinking_config is None
 
 
-def test_unsupported_thinking_config_is_safely_ignored(waits: list[float], thinking_support: set[str]) -> None:
-    """模型不支援 thinking_budget（400）：同一顆模型改用一般請求，不換模型、不等待。"""
-    client, fake = gemini([thinking_rejected(), OK])
+@pytest.mark.parametrize(
+    "message", ["Request contains an invalid argument.", "Thinking budget is not supported for this model."]
+)
+def test_400_with_thinking_config_retries_without_it(
+    waits: list[float], thinking_support: set[str], message: str
+) -> None:
+    """帶 thinking_config 收到 400（即使是通用訊息）：同一顆模型移除設定、不等待重試一次，並記住。"""
+    client, fake = gemini([invalid_argument(message), OK])
 
     result = parse_structured(client, system="s", content="c", output_model=Answer)
 
@@ -321,23 +327,47 @@ def test_unsupported_model_is_remembered(thinking_support: set[str]) -> None:
     assert fake.calls[0]["config"].thinking_config is None
 
 
-def test_other_400_errors_are_not_retried(waits: list[float], thinking_support: set[str]) -> None:
-    bad_request = genai_errors.ClientError(400, {"error": {"code": 400, "message": "bad schema", "status": "INVALID_ARGUMENT"}})
-    client, fake = gemini([bad_request, OK])
+def test_lite_fallback_inside_quality_tier_drops_thinking(waits: list[float], thinking_support: set[str]) -> None:
+    """quality 級主力模型 503 → 換 lite；lite 拒絕 thinking_config（400）時移除設定重試成功。"""
+    client, fake = gemini([busy(503), invalid_argument(), OK])
+
+    result = parse_structured(client, system="s", content="c", output_model=Answer)
+
+    assert result == Answer(text="ok")
+    assert fake.models_called == ["gemini-3.5-flash", "gemini-3.5-flash-lite", "gemini-3.5-flash-lite"]
+    assert fake.calls[2]["config"].thinking_config is None
+    assert waits == [GEMINI_RETRY_DELAY_SECONDS]  # 只有換模型時等 0.1 秒，移除設定重試不等待
+    assert thinking_support == {"gemini-3.5-flash-lite"}
+
+
+def test_400_without_thinking_config_is_not_retried(waits: list[float], thinking_support: set[str]) -> None:
+    """沒帶 thinking_config（fast 級）的 400 是請求本身有問題：直接報錯，不重試、不換模型。"""
+    client, fake = gemini([invalid_argument("bad schema"), OK])
+
+    with pytest.raises(LLMResponseError, match="400"):
+        parse_structured(client, system="s", content="c", output_model=Answer, tier="fast")
+    assert len(fake.calls) == 1
+    assert thinking_support == set()
+
+
+def test_genuine_bad_request_is_not_remembered(waits: list[float], thinking_support: set[str]) -> None:
+    """移除 thinking_config 後仍是 400：問題不在 thinking 設定 → 照常報錯，且不誤記該模型不支援。"""
+    client, fake = gemini([invalid_argument("bad schema"), invalid_argument("bad schema"), OK])
 
     with pytest.raises(LLMResponseError, match="400"):
         parse_structured(client, system="s", content="c", output_model=Answer)
-    assert fake.models_called == ["gemini-3.5-flash"]
+    assert fake.models_called == ["gemini-3.5-flash", "gemini-3.5-flash"]
     assert thinking_support == set()
 
 
 def test_504_after_thinking_fallback_still_switches_model(waits: list[float], thinking_support: set[str]) -> None:
-    """不支援 thinking 的模型改用一般請求後仍逾時（504）：照常 0.1 秒內換下一顆候補。"""
+    """移除 thinking_config 重試後逾時（504）：記住該模型不支援，照常 0.1 秒內換下一顆候補。"""
     timeout = genai_errors.ServerError(504, {"error": {"code": 504, "message": "deadline", "status": "DEADLINE_EXCEEDED"}})
-    client, fake = gemini([thinking_rejected(), timeout, OK])
+    client, fake = gemini([invalid_argument(), timeout, OK])
 
     result = parse_structured(client, system="s", content="c", output_model=Answer)
 
     assert result == Answer(text="ok")
     assert fake.models_called == ["gemini-3.5-flash", "gemini-3.5-flash", "gemini-3.5-flash-lite"]
     assert waits == [GEMINI_RETRY_DELAY_SECONDS]
+    assert "gemini-3.5-flash" in thinking_support
