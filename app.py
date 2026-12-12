@@ -20,7 +20,7 @@ from streamlit.delta_generator import DeltaGenerator  # noqa: E402
 from src.core.intent_router import IntentRouter, RouterDecision, WorkflowIntent
 from src.core.llm_client import get_api_key, has_api_key
 from src.core.ocr_engine import OCREngine, OCRResult
-from src.core.student_persona import StudentPersonaEngine, is_meaningful, teaching_strategy
+from src.core.student_persona import OBSERVATION_WINDOW, StudentPersonaEngine, is_meaningful, teaching_strategy
 from src.workflows.concept_rag.workflow import ConceptRAGWorkflow
 from src.workflows.diagnosis.draft_correction import (
     CorrectionInterpreter,
@@ -117,7 +117,11 @@ DEFAULT_RESPONSES: dict[WorkflowIntent, str] = {
     WorkflowIntent.REPORT: "學習報告功能開發中，之後會整理你常見的卡點類型與進步軌跡 📊",
     WorkflowIntent.GENERAL_CHAT: (
         "嗨，我是 MathMind 🧮！可以在左側上傳題目與手寫草稿，"
-        "或直接問我數學觀念。我不會直接給答案，但會陪你一步步想出來。"
+        "或直接問我數學觀念。我不會直接給答案，但會陪你一步步想出來。\n\n"
+        "🎛️ **想調整互動節奏與風格？** 隨時在對話框直接告訴我，例如："
+        "「**節奏快一點 / 不用每題慢慢引導**」、「**步驟拆細一點 / 一步步帶我看**」、"
+        "「**講一下公式怎麼來的 / 推導原理**」、「**我習慣心算跳步驟**」，"
+        "我會自動記住你的偏好並更新你的專屬學習者畫像。"
     ),
 }
 
@@ -177,7 +181,17 @@ NICKNAME_EXISTS_TEMPLATE = (
     "若是新使用者，為避免紀錄混在一起，建議改用其他專屬暱稱。"
 )
 NICKNAME_NEW_TEMPLATE = "✨ 已為『{nickname}』建立全新專屬檔案！"
-PERSONA_EMPTY_HINT = "尚未累積足夠資料：歸檔錯題，或在對話中告訴我你的學習習慣（例如「步驟太快了」），畫像就會自動演化。"
+PERSONA_TURNS_KEY = "persona_dialogue_turns"  # {暱稱: 本工作階段對話輪數}，供每 3 輪定期觀察
+STYLE_TIPS_LABEL = "💡 想要調整 AI 的教學節奏或風格？點我看推薦關鍵字"
+STYLE_TIPS_MARKDOWN = (
+    "直接在對話框用自己的話告訴我就可以，系統會自動記住並更新你的畫像：\n\n"
+    "- ⏩ **節奏快慢**：「節奏快一點」、「不用每題都慢慢引導」、「講重點就好」\n"
+    "- 🪜 **拆解深度**：「步驟拆細一點」、「一步步帶我看」、「這裡跳太快我看不懂」\n"
+    "- 📐 **觀念推導**：「講一下公式怎麼來的」、「想知道推導原理」、「定義背不起來」\n"
+    "- 🧠 **習慣告知**：「我習慣心算跳步驟」、「我常忘記檢查條件」、「我希望先看例子」\n\n"
+    "不論怎麼調整，我都會用提示與提問陪你想，不會直接給最終答案。"
+)
+PERSONA_EMPTY_HINT ="尚未累積足夠資料：歸檔錯題，或在對話中告訴我你的學習習慣（例如「步驟太快了」），畫像就會自動演化。"
 CORRECTION_HELP = (
     "我想採用你的更正，但不確定要改的是哪一段 🤔\n\n"
     "可以用「把 A 改成 B」或「不是 A，是 B」告訴我要改哪一段。"
@@ -407,10 +421,28 @@ def refresh_persona_from_mistakes() -> None:
         logger.warning("錯題歸檔後更新人物畫像失敗", exc_info=True)
 
 
+def recent_student_messages(user_text: str, window: int = OBSERVATION_WINDOW) -> list[str]:
+    """最近幾句學生發言（含本句；本句尚未寫入對話紀錄）。"""
+    previous = [str(m["content"]) for m in st.session_state.messages if m["role"] == "user"]
+    return [*previous, user_text][-window:]
+
+
 def learn_preferences(user_text: str) -> None:
-    """軌道 B：自由對話或追問中偵測到學習偏好時，以 fast 模型輕量更新畫像（失敗或無 Key 時靜默略過）。"""
+    """軌道 B：對話中更新引導偏好（失敗或無 Key 時靜默略過）。
+
+    命中偏好訊號詞時立即分析；另外每位學習者的對話輪數達 3 的倍數時做一次定期背景觀察。
+    輪數以本次工作階段、依暱稱分別累計（切換暱稱不會混算）。
+    """
+    user_id = current_user_id()
+    turns: dict[str, int] = st.session_state.setdefault(PERSONA_TURNS_KEY, {})
+    turns[user_id] = turns.get(user_id, 0) + 1
     try:
-        get_persona_engine().learn_preferences(current_user_id(), user_text)
+        get_persona_engine().learn_preferences(
+            user_id,
+            user_text,
+            turn_count=turns[user_id],
+            recent_messages=recent_student_messages(user_text),
+        )
     except Exception:  # noqa: BLE001
         logger.warning("對話偏好萃取失敗", exc_info=True)
 
@@ -1013,15 +1045,17 @@ def render_persona_card() -> None:
         st.markdown(f"#### 👤 {user_id} 的 AI 學習者畫像")
         if persona is None or not is_meaningful(persona):
             st.caption(PERSONA_EMPTY_HINT)
-            return
-        lines = [
-            f"- **學習類型**：{persona.learner_archetype or '資料累積中'}",
-            f"- **弱點單元**：{'、'.join(persona.weak_units) or '尚無'}",
-            f"- **互動風格偏好**：{persona.preferred_guidance_style or '尚未從對話中觀察到'}",
-            f"- **AI 目前調整的教學策略**：{teaching_strategy(persona) or '維持蘇格拉底式提問引導'}",
-        ]
-        st.markdown(normalize_math_display("\n".join(lines)))
-        st.caption(f"畫像已更新 {persona.interaction_count} 次｜最後更新：{persona.updated_at}（UTC）")
+        else:
+            lines = [
+                f"- **學習類型**：{persona.learner_archetype or '資料累積中'}",
+                f"- **弱點單元**：{'、'.join(persona.weak_units) or '尚無'}",
+                f"- **互動風格偏好**：{persona.preferred_guidance_style or '尚未從對話中觀察到'}",
+                f"- **AI 目前調整的教學策略**：{teaching_strategy(persona) or '維持蘇格拉底式提問引導'}",
+            ]
+            st.markdown(normalize_math_display("\n".join(lines)))
+            st.caption(f"畫像已更新 {persona.interaction_count} 次｜最後更新：{persona.updated_at}（UTC）")
+        with st.expander(STYLE_TIPS_LABEL):
+            st.markdown(STYLE_TIPS_MARKDOWN)
 
 
 def render_custom_generator() -> None:

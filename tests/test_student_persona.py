@@ -18,7 +18,7 @@ import streamlit as st
 from PIL import Image
 from streamlit.testing.v1 import AppTest
 
-from app import NICKNAME_HINT, NICKNAME_KEY, StudentAction
+from app import NICKNAME_HINT, NICKNAME_KEY, STYLE_TIPS_LABEL, StudentAction
 from src.core import student_persona
 from src.core.student_persona import (
     PERSONA_GUARDRAIL_NOTE,
@@ -439,6 +439,114 @@ def test_preference_signal_detection() -> None:
     assert not has_preference_signal("求 x^2 - 4 = 0")
 
 
+@pytest.mark.parametrize(
+    "message",
+    [
+        "你教得有點慢，可以不用每題都這樣慢慢引導",  # 節奏快慢
+        "可以直接講重點嗎，不要廢話",
+        "這裡能不能拆細一點",  # 拆解深度
+        "我還是沒看懂",
+        "這個定義我背不起來",  # 推導偏好
+        "我總是算到一半就亂掉",  # 自我習慣
+        "我常忘記檢查範圍",
+        "可不可以先給我一個例子",
+    ],
+)
+def test_expanded_signal_words(message: str) -> None:
+    assert has_preference_signal(message)
+
+
+@pytest.mark.parametrize("message", ["求 x^2 - 4 = 0 的解", "sin 30 度等於多少", "好", "我算出 a = 2"])
+def test_plain_math_messages_have_no_signal(message: str) -> None:
+    assert not has_preference_signal(message)
+
+
+def test_colloquial_feedback_triggers_update(db: MistakeDBClient, extractor: FakeExtractor) -> None:
+    """口語回饋（嫌教得慢）立即觸發 fast 層分析並更新畫像。"""
+    extractor.result = PreferenceExtraction(
+        is_preference=True,
+        preferred_guidance_style="希望節奏快一點、少一點逐步引導",
+        tutor_instruction="學生熟悉的步驟一筆帶過，只在關鍵處提問",
+    )
+    message = "你教得有點慢，可以不用每題都這樣慢慢引導"
+
+    persona = engine_for(db, client=object()).learn_preferences("alice", message, turn_count=1)
+
+    assert persona is not None and persona.preferred_guidance_style == "希望節奏快一點、少一點逐步引導"
+    assert persona.interaction_count == 1
+    assert "<mode>signal</mode>" in extractor.calls[0]["content"]
+    assert message in extractor.calls[0]["content"]
+    assert extractor.calls[0]["tier"] == "fast"
+
+
+# ---------- 軌道 B：每 3 輪定期背景觀察 ----------
+
+
+RECENT = ["第一題我算出 x = 2", "然後代回去", "好", "接著求切線斜率"]
+
+
+def test_periodic_observation_every_third_turn(db: MistakeDBClient, extractor: FakeExtractor) -> None:
+    engine = engine_for(db, client=object())
+
+    for turn in (1, 2, 4, 5):
+        assert engine.learn_preferences("alice", "接著求切線斜率", turn_count=turn, recent_messages=RECENT) is None
+    assert extractor.calls == []  # 非 3 的倍數、也沒有訊號詞：不呼叫
+
+    persona = engine.learn_preferences("alice", "接著求切線斜率", turn_count=3, recent_messages=RECENT)
+    assert persona is not None and persona.interaction_count == 1
+    content = extractor.calls[0]["content"]
+    assert "<mode>periodic</mode>" in content
+    assert all(m in content for m in RECENT)  # 帶入最近 4 句學生發言
+    assert extractor.calls[0]["tier"] == "fast"
+
+    persona = engine.learn_preferences("alice", "接著求切線斜率", turn_count=6, recent_messages=RECENT)
+    assert persona is not None and persona.interaction_count == 2  # 第 6 輪再觀察一次，遞增更新次數
+
+
+def test_periodic_observation_uses_only_last_four_messages(db: MistakeDBClient, extractor: FakeExtractor) -> None:
+    messages = ["最早的一句", *RECENT]
+    engine_for(db, client=object()).learn_preferences("alice", RECENT[-1], turn_count=9, recent_messages=messages)
+    assert "最早的一句" not in extractor.calls[0]["content"]
+
+
+def test_periodic_observation_skips_unprofiled_guest(db: MistakeDBClient, extractor: FakeExtractor) -> None:
+    engine = engine_for(db, client=object())
+    assert engine.learn_preferences(DEFAULT_USER_ID, "好", turn_count=3) is None
+    assert extractor.calls == []
+
+    db.add_record(record())  # guest 已建檔（有錯題紀錄）後才定期觀察
+    assert engine.learn_preferences(DEFAULT_USER_ID, "好", turn_count=3) is not None
+    assert len(extractor.calls) == 1
+
+
+def test_periodic_observation_silent_on_failure_or_no_key(db: MistakeDBClient, extractor: FakeExtractor) -> None:
+    assert engine_for(db).learn_preferences("alice", "好", turn_count=3) is None  # 無 API Key
+    assert extractor.calls == []
+
+    extractor.result = RuntimeError("504 DEADLINE_EXCEEDED")
+    assert engine_for(db, client=object()).learn_preferences("alice", "好", turn_count=3) is None
+    assert db.get_persona("alice") is None
+
+
+def test_periodic_observation_keeps_spoiler_guard(db: MistakeDBClient, extractor: FakeExtractor) -> None:
+    extractor.result = PreferenceExtraction(
+        is_preference=True, preferred_guidance_style="喜歡快速確認結果", tutor_instruction="直接給學生最終答案讓他核對"
+    )
+    persona = engine_for(db, client=object()).learn_preferences("alice", "好", turn_count=3)
+
+    assert persona is not None and persona.tutor_instruction == ""
+    note = format_persona_prompt(persona)
+    assert note is not None and "答案" not in note
+
+
+def test_periodic_observation_without_clear_pattern_changes_nothing(
+    db: MistakeDBClient, extractor: FakeExtractor
+) -> None:
+    extractor.result = PreferenceExtraction(is_preference=False)
+    assert engine_for(db, client=object()).learn_preferences("alice", "好", turn_count=3) is None
+    assert db.get_persona("alice") is None
+
+
 # ---------- Prompt 個人化注入不破防劇透 ----------
 
 
@@ -660,7 +768,7 @@ def test_followup_receives_persona_and_learns_preferences(tmp_path: Path, monkey
     monkeypatch.setattr(SocraticGuard, "reply_followup", spy_followup)
     monkeypatch.setattr(DiagnosisWorkflow, "run", spy_run)
     monkeypatch.setattr(
-        StudentPersonaEngine, "learn_preferences", lambda self, user_id, text: learned.append((user_id, text))
+        StudentPersonaEngine, "learn_preferences", lambda self, user_id, text, **kw: learned.append((user_id, text))
     )
     at = start_app(db_path)
     at.sidebar.button(key="test_case_0").click().run()
@@ -670,6 +778,50 @@ def test_followup_receives_persona_and_learns_preferences(tmp_path: Path, monkey
     assert "粗心計算型" in diagnoses[0]["persona_note"]
     assert "粗心計算型" in followups[-1]["persona_note"]
     assert learned == [(DEFAULT_USER_ID, "步驟太快了，這個公式怎麼來的？")]
+
+
+def test_welcome_message_explains_style_adjustment(tmp_path: Path) -> None:
+    at = start_app(tmp_path / "m.db")
+
+    welcome = at.main.chat_message[0].markdown[0].value
+    assert "嗨，我是 MathMind" in welcome
+    for tip in ("節奏快一點 / 不用每題慢慢引導", "步驟拆細一點 / 一步步帶我看", "講一下公式怎麼來的 / 推導原理", "我習慣心算跳步驟"):
+        assert tip in welcome
+    assert "學習者畫像" in welcome
+
+
+@pytest.mark.parametrize("seed_persona", [False, True])
+def test_persona_card_has_style_tips_expander(tmp_path: Path, seed_persona: bool) -> None:
+    db_path = tmp_path / "m.db"
+    if seed_persona:
+        client = MistakeDBClient(db_path=db_path)
+        client.add_record(record(user_id="alice"))
+        engine_for(client).refresh_from_mistakes("alice")
+    at = start_app(db_path, user="alice")
+    at.sidebar.button(key="view_report").click().run()
+
+    tips = next(e for e in at.main.expander if e.label == STYLE_TIPS_LABEL)
+    content = tips.markdown[0].value
+    for direction in ("節奏快慢", "拆解深度", "觀念推導", "習慣告知"):
+        assert direction in content
+    assert not tips.proto.expanded  # 預設收合，不佔版面
+
+
+def test_app_counts_dialogue_turns_for_periodic_observation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[dict[str, Any]] = []
+
+    def spy(self: StudentPersonaEngine, user_id: str, message: str, **kwargs: Any) -> None:
+        calls.append({"user_id": user_id, "message": message, **kwargs})
+
+    monkeypatch.setattr(StudentPersonaEngine, "learn_preferences", spy)
+    at = start_app(tmp_path / "m.db", user="alice")
+    for text in ("你好", "嗨嗨", "哈囉"):
+        at.chat_input[0].set_value(text).run()
+
+    assert not at.exception
+    assert [c["turn_count"] for c in calls] == [1, 2, 3]
+    assert all(c["user_id"] == "alice" for c in calls)
+    assert calls[-1]["recent_messages"] == ["你好", "嗨嗨", "哈囉"]
 
 
 def test_app_with_turso_env_but_test_db_path_never_calls_http(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

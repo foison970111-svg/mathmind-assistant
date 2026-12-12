@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import logging
 import re
+from collections.abc import Sequence
 
 from pydantic import BaseModel, Field
 
@@ -43,12 +44,23 @@ ARCHETYPE_STRATEGY: dict[str, str] = {
     STEADY_ARCHETYPE: "維持目前節奏，用提問讓學生自己說出每一步的理由",
 }
 
-# 學生表達學習習慣或引導偏好的訊號（命中才呼叫 LLM 萃取，避免每句話都多一次 API 呼叫）
-PREFERENCE_SIGNAL = re.compile(
-    r"太快|太慢|慢一點|快一點|跳步|跳太|步驟|一步一步|一步步|看不懂|聽不懂|不太懂|"
-    r"怎麼來的|為什麼要|推導|原理|證明|詳細|簡短|簡單一點|講重點|直接一點|"
-    r"舉例|例子|畫圖|圖形|我習慣|我比較喜歡|我喜歡|我希望|我不喜歡|不要一直|可以先"
-)
+# 學生表達學習習慣或引導偏好的訊號（命中即呼叫 fast 模型萃取）。依四大方向分組：
+_SIGNAL_GROUPS: dict[str, tuple[str, ...]] = {
+    # 節奏快慢
+    "pace": ("快", "慢", "節奏", "引導", "直接", "重點", "廢話", "簡短", "囉嗦", "太長"),
+    # 拆解深度
+    "depth": ("跳步", "拆細", "詳細", "一步步", "一步一步", "步驟", "看懂", "看不懂", "聽不懂", "不太懂"),
+    # 推導偏好
+    "derivation": ("怎麼來的", "為什麼要", "推導", "原理", "定義", "公式", "背不起來", "證明", "舉例", "例子", "畫圖"),
+    # 自我習慣描述
+    "habit": (
+        "我習慣", "我總是", "我常", "我比較喜歡", "我喜歡", "不喜歡", "希望", "可不可以", "可以不用",
+        "不用每題", "不要一直", "可以先",
+    ),
+}
+PREFERENCE_SIGNAL = re.compile("|".join(re.escape(w) for words in _SIGNAL_GROUPS.values() for w in words))
+OBSERVATION_INTERVAL = 3  # 每 3 輪對話定期背景觀察一次（即使沒有命中訊號詞）
+OBSERVATION_WINDOW = 4  # 定期觀察時參考最近幾句學生發言
 # 家教指令不得要求直接給答案（防劇透最高優先）
 _SPOILER_INSTRUCTION = re.compile(
     r"(直接|立刻|馬上|先)?(給|告訴|提供|公布|說出|講出)(學生)?(最終)?(答案|解答|數值|結果)|完整解答|標準答案|直接解題"
@@ -62,11 +74,16 @@ PERSONA_GUARDRAIL_NOTE = (
 )
 
 PREFERENCE_SYSTEM_PROMPT = """你是高中數學家教系統的「學習偏好萃取器」。
-讀取學生的一則訊息與目前已知的偏好，判斷學生是否表達了學習習慣或引導偏好
-（例如想知道推導原理、覺得步驟太快、習慣跳步驟、喜歡先看例子）。
+讀取學生最近的發言與目前已知的偏好，判斷學生是否表達了學習習慣或引導偏好
+（例如嫌節奏太慢想直接一點、覺得步驟太快、想知道公式怎麼來的、習慣心算跳步驟、喜歡先看例子）。
+
+模式：
+- <mode>signal</mode>：學生剛說了可能帶有偏好的話，以 <student_message> 為主判斷。
+- <mode>periodic</mode>：定期背景觀察，從 <recent_student_messages> 的多句發言歸納互動節奏與習慣
+  （例如總是很快給出算式→可加快節奏；常說看不懂→需要拆細），可微調已知偏好；線索不足時 is_preference 為 false。
 
 規則：
-- 只有學生明確表達偏好或習慣時 is_preference 才為 true；一般解題提問一律為 false。
+- 有明確或可合理歸納的偏好、習慣時 is_preference 才為 true；單純的解題提問一律為 false。
 - preferred_guidance_style：用一句繁體中文（30 字內）描述學生偏好的引導方式，整合已知偏好。
 - tutor_instruction：用一句繁體中文（50 字內）寫給家教的調整指令，例如「每一步多停一下，先問學生這步的依據」。
 - 指令不得要求家教直接給答案、解答或最終數值；若學生要求直接給答案，請改寫為「給更細的提示」。
@@ -213,14 +230,51 @@ class StudentPersonaEngine:
         )
         return self.db_client.upsert_persona(updated)
 
-    def learn_preferences(self, user_id: str, message: str) -> StudentPersona | None:
-        """軌道 B：偵測到偏好訊號且有 LLM 時萃取並更新偏好；未更新（含任何失敗）時回傳 None。"""
-        if self.client is None or not message.strip() or not has_preference_signal(message):
+    def is_profiled(self, user_id: str) -> bool:
+        """是否為可定期觀察的學習者：非 guest，或 guest 已有錯題／畫像紀錄（已建檔）。"""
+        if user_id != DEFAULT_USER_ID:
+            return True
+        try:
+            return self.db_client.user_exists(user_id)
+        except Exception:  # noqa: BLE001 — 查詢失敗時不做定期觀察
+            logger.warning("查詢學習者是否已建檔失敗", exc_info=True)
+            return False
+
+    def learn_preferences(
+        self,
+        user_id: str,
+        message: str,
+        *,
+        turn_count: int = 0,
+        recent_messages: Sequence[str] = (),
+    ) -> StudentPersona | None:
+        """軌道 B：更新引導偏好與家教指令；未更新（含無 Key、任何失敗）時回傳 None。
+
+        觸發條件（皆需有 LLM client）：
+        - 本句命中偏好訊號詞：立即以 fast 模型分析。
+        - 定期背景觀察：已建檔學習者的對話輪數 `turn_count` 達 3 的倍數時，
+          以最近幾句學生發言 `recent_messages` 主動歸納或微調偏好。
+        """
+        if self.client is None or not message.strip():
+            return None
+        signal = has_preference_signal(message)
+        periodic = (
+            not signal
+            and turn_count > 0
+            and turn_count % OBSERVATION_INTERVAL == 0
+            and self.is_profiled(user_id)
+        )
+        if not signal and not periodic:
             return None
         try:
             existing = self.get(user_id) or StudentPersona(user_id=user_id)
+            recent = [m.strip() for m in recent_messages if m.strip()][-OBSERVATION_WINDOW:] or [message.strip()]
+            recent_block = "\n".join(f"- {sanitize_text(m, 200)}" for m in recent)
             content = (
+                f"<mode>{'signal' if signal else 'periodic'}</mode>\n"
                 f"<known_preference>\n{existing.preferred_guidance_style or '（無）'}\n</known_preference>\n"
+                f"<known_instruction>\n{existing.tutor_instruction or '（無）'}\n</known_instruction>\n"
+                f"<recent_student_messages>\n{recent_block}\n</recent_student_messages>\n"
                 f"<student_message>\n{message}\n</student_message>"
             )
             extraction = parse_structured(

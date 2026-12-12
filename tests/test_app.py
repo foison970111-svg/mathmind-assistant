@@ -1243,7 +1243,8 @@ def seed_mixed_records(db_path: Path) -> None:
 
 
 def history_labels(at: AppTest) -> list[str]:
-    return [e.label for e in at.main.expander]
+    # 只取病歷明細（標籤以 #編號 開頭），排除畫像卡片的「調整教學風格」說明折疊區
+    return [e.label for e in at.main.expander if e.label.startswith("#")]
 
 
 def test_history_lists_all_records_newest_first(report_db: Path) -> None:
