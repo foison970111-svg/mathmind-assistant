@@ -1014,3 +1014,317 @@ def test_app_without_key_adds_no_persona_status(tmp_path: Path) -> None:
     at.chat_input[0].set_value("你教得有點慢").run()
 
     assert "👤" not in at.main.caption[-1].value
+
+
+# ---------- 滾動式學習摘要（Rolling Learning Summary） ----------
+
+from src.core.student_persona import (  # noqa: E402
+    MAX_SUMMARY_CHARS,
+    SUMMARY_PROMPT_LABEL,
+    SessionSummary,
+    filter_summary_spoilers,
+    update_session_summary,
+)
+from app import (  # noqa: E402
+    IDENTITY_INPUT_KEY,
+    IDENTITY_TITLE,
+    NICKNAME_SUMMARY_NOTE,
+    SUMMARY_UPDATED_STATUS,
+)
+
+DIALOGUE = ["學生：拋物線 $(y-1)^2 = 4(x-2)$ 的焦點怎麼找？", "家教：先想想標準式裡的 $c$ 代表什麼？", "學生：我配方一直算錯"]
+
+
+class FakeLLM:
+    """攔截 student_persona.parse_structured：摘要回傳 SessionSummary，偏好萃取回傳「沒有偏好」。"""
+
+    def __init__(self, summary: str = "練習拋物線焦點，卡在配方的常數項；下次從標準式中 c 的意義接著練。") -> None:
+        self.summary: str | Exception = summary
+        self.fast_error: Exception | None = None
+        self.calls: list[dict[str, Any]] = []
+
+    def __call__(self, client: Any, **kwargs: Any) -> Any:
+        self.calls.append(kwargs)
+        if kwargs["output_model"] is PreferenceExtraction:
+            return PreferenceExtraction(is_preference=False)
+        if kwargs.get("tier") == "fast" and self.fast_error is not None:
+            raise self.fast_error
+        if isinstance(self.summary, Exception):
+            raise self.summary
+        return SessionSummary(summary=self.summary)
+
+    @property
+    def summary_calls(self) -> list[dict[str, Any]]:
+        return [c for c in self.calls if c["output_model"] is SessionSummary]
+
+
+@pytest.fixture
+def fake_llm(monkeypatch: pytest.MonkeyPatch) -> FakeLLM:
+    fake = FakeLLM()
+    monkeypatch.setattr(student_persona, "parse_structured", fake)
+    return fake
+
+
+def test_legacy_persona_table_gets_session_summary(tmp_path: Path) -> None:
+    path = tmp_path / "legacy_persona.db"
+    conn = sqlite3.connect(path)
+    conn.execute(
+        "CREATE TABLE student_persona (user_id TEXT PRIMARY KEY, learner_archetype TEXT NOT NULL DEFAULT '', "
+        "weak_units TEXT NOT NULL DEFAULT '[]', common_error_patterns TEXT NOT NULL DEFAULT '[]', "
+        "preferred_guidance_style TEXT NOT NULL DEFAULT '', tutor_instruction TEXT NOT NULL DEFAULT '', "
+        "interaction_count INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)"
+    )
+    conn.execute(
+        "INSERT INTO student_persona (user_id, preferred_guidance_style, interaction_count, created_at, updated_at) "
+        "VALUES ('alice', '喜歡先看推導', 4, '2026-01-01 00:00:00', '2026-01-02 00:00:00')"
+    )
+    conn.commit()
+    conn.close()
+
+    client = MistakeDBClient(db_path=path)
+    persona = client.get_persona("alice")
+
+    assert persona is not None
+    assert persona.preferred_guidance_style == "喜歡先看推導" and persona.interaction_count == 4  # 舊資料不遺失
+    assert persona.session_summary == ""
+    client.upsert_persona(persona.model_copy(update={"session_summary": "練習拋物線"}))
+    assert client.get_persona("alice").session_summary == "練習拋物線"  # type: ignore[union-attr]
+    MistakeDBClient(db_path=path)  # 再次初始化不會重複加欄位
+
+
+def test_turso_persona_roundtrip_keeps_summary() -> None:
+    client = MistakeDBClient(turso_url=TURSO_URL, turso_token=TURSO_TOKEN, opener=FakeTursoServer())
+    client.upsert_persona(StudentPersona(user_id="alice", session_summary="練習空間向量"))
+    assert client.get_persona("alice").session_summary == "練習空間向量"  # type: ignore[union-attr]
+
+
+def test_summary_rolls_previous_summary_and_persists(db: MistakeDBClient, fake_llm: FakeLLM) -> None:
+    db.upsert_persona(StudentPersona(user_id="alice", session_summary="上週練橢圓定義", preferred_guidance_style="喜歡快節奏"))
+
+    outcome = update_session_summary("alice", DIALOGUE, object(), db)  # type: ignore[arg-type]
+
+    assert outcome.status == "updated"
+    content = fake_llm.summary_calls[0]["content"]
+    assert "上週練橢圓定義" in content  # 舊摘要一起濃縮
+    assert all(line in content for line in DIALOGUE)
+    assert fake_llm.summary_calls[0]["tier"] == "fast"
+    stored = db.get_persona("alice")
+    assert stored is not None
+    assert stored.session_summary == "練習拋物線焦點，卡在配方的常數項；下次從標準式中 c 的意義接著練。"
+    assert stored.preferred_guidance_style == "喜歡快節奏"  # 其他畫像欄位不受影響
+
+
+def test_summary_is_limited_to_150_chars(db: MistakeDBClient, fake_llm: FakeLLM) -> None:
+    fake_llm.summary = "練習三角函數疊合" * 40
+    update_session_summary("alice", DIALOGUE, object(), db)  # type: ignore[arg-type]
+    stored = db.get_persona("alice")
+    assert stored is not None and len(stored.session_summary) == MAX_SUMMARY_CHARS
+
+
+def test_summary_falls_back_to_quality(db: MistakeDBClient, fake_llm: FakeLLM) -> None:
+    fake_llm.fast_error = BusyError(503)
+    outcome = update_session_summary("alice", DIALOGUE, object(), db)  # type: ignore[arg-type]
+    assert outcome.status == "updated"
+    assert [c["tier"] for c in fake_llm.summary_calls] == ["fast", "quality"]
+
+
+def test_summary_silently_skips_without_key_or_on_failure(db: MistakeDBClient, fake_llm: FakeLLM) -> None:
+    assert update_session_summary("alice", DIALOGUE, None, db).reason == "no_key"
+    assert fake_llm.summary_calls == []
+
+    fake_llm.summary = BusyError(503)
+    outcome = update_session_summary("alice", DIALOGUE, object(), db)  # type: ignore[arg-type]
+    assert outcome.status == "skipped" and outcome.reason == "api_error: 503"
+    assert db.get_persona("alice") is None
+
+
+def test_summary_only_for_profiled_users(db: MistakeDBClient, fake_llm: FakeLLM) -> None:
+    outcome = update_session_summary(DEFAULT_USER_ID, DIALOGUE, object(), db)  # type: ignore[arg-type]
+    assert outcome.status == "not_triggered" and fake_llm.summary_calls == []
+
+    db.add_record(record())  # guest 已建檔
+    assert update_session_summary(DEFAULT_USER_ID, DIALOGUE, object(), db).status == "updated"  # type: ignore[arg-type]
+
+
+def test_summary_filters_final_answers(db: MistakeDBClient, fake_llm: FakeLLM) -> None:
+    fake_llm.summary = (
+        "練習拋物線焦點，學生卡在配方。最後答案是 (3, 1)。焦點為 (3, 1)。學生最後寫出 (3,1) 這個點。下次接著練準線。"
+    )
+    update_session_summary("alice", DIALOGUE, object(), db, final_answers=["(3, 1)"])  # type: ignore[arg-type]
+
+    stored = db.get_persona("alice")
+    assert stored is not None
+    assert stored.session_summary == "練習拋物線焦點，學生卡在配方。下次接著練準線。"
+
+
+@pytest.mark.parametrize(
+    "sentence",
+    ["答案是 12。", "解得 x = 3。", "所以 a = -2。", "頂點為 (2, 1)。", "最大值是 5。"],
+)
+def test_summary_spoiler_patterns(sentence: str) -> None:
+    assert filter_summary_spoilers(f"練習二次函數。{sentence}下次練配方。") == "練習二次函數。下次練配方。"
+
+
+def test_summary_is_injected_into_prompt() -> None:
+    persona = StudentPersona(user_id="alice", session_summary="上次練到拋物線準線，卡在 c 的正負號")
+    note = format_persona_prompt(persona)  # 只有摘要也算有效畫像
+
+    assert note == f"{SUMMARY_PROMPT_LABEL}上次練到拋物線準線，卡在 c 的正負號"
+    system = personalize_system(FOLLOWUP_SYSTEM_PROMPT, note)
+    assert system.startswith(FOLLOWUP_SYSTEM_PROMPT)
+    assert "【近期學習進度摘要】上次練到拋物線準線" in system and system.endswith(PERSONA_GUARDRAIL_NOTE)
+
+
+# ---------- 前端：進場二選一、歡迎回來、摘要觸發與注入 ----------
+
+
+def seed_summary(db_path: Path, user_id: str = "小明", summary: str = "上次練拋物線焦點，卡在配方") -> None:
+    client = MistakeDBClient(db_path=db_path)
+    client.add_record(record(user_id=user_id))
+    client.upsert_persona(StudentPersona(user_id=user_id, session_summary=summary))
+
+
+def welcome_text(at: AppTest) -> str:
+    return at.main.chat_message[0].markdown[0].value
+
+
+def test_identity_card_preview_for_existing_nickname_with_summary(tmp_path: Path) -> None:
+    db_path = tmp_path / "m.db"
+    seed_summary(db_path)
+    at = start_app(db_path)
+
+    at.text_input(key=IDENTITY_INPUT_KEY).set_value("小明").run()
+
+    warning = at.main.warning[0].value
+    assert "系統已有『小明』的學習紀錄" in warning and NICKNAME_SUMMARY_NOTE in warning
+    assert at.session_state["user_id"] == DEFAULT_USER_ID  # 尚未按下開始，不會切換
+
+
+def test_identity_card_preview_for_new_nickname(tmp_path: Path) -> None:
+    at = start_app(tmp_path / "m.db")
+    at.text_input(key=IDENTITY_INPUT_KEY).set_value("新同學").run()
+    assert "『新同學』目前沒有任何紀錄" in at.main.success[0].value
+
+
+def test_existing_nickname_loads_welcome_back_summary(tmp_path: Path) -> None:
+    db_path = tmp_path / "m.db"
+    seed_summary(db_path)
+    at = start_app(db_path)
+    assert "歡迎回來" not in welcome_text(at)
+
+    at.text_input(key=IDENTITY_INPUT_KEY).set_value("小明").run()
+    at.button(key="identity_start").click().run()
+
+    assert not at.exception
+    assert at.session_state["user_id"] == "小明"
+    assert at.session_state["identity_chosen"] is True
+    assert "小明" in str(at.query_params.get("user"))
+    welcome = welcome_text(at)
+    assert welcome.startswith("👋 歡迎回來，**小明**！上次學習摘要：上次練拋物線焦點，卡在配方")
+    assert "嗨，我是 MathMind" in welcome  # 原本的歡迎語與調整風格提示仍保留
+    assert not any(IDENTITY_TITLE in m.value for m in at.main.markdown)  # 選擇卡已收起
+    assert at.sidebar.text_input(key=NICKNAME_KEY).value == "小明"
+
+
+def test_bookmark_url_shows_welcome_back_without_card(tmp_path: Path) -> None:
+    db_path = tmp_path / "m.db"
+    seed_summary(db_path)
+    at = start_app(db_path, user="小明")
+
+    assert at.session_state["identity_chosen"] is True
+    assert welcome_text(at).startswith("👋 歡迎回來，**小明**！")
+    assert not any(IDENTITY_TITLE in m.value for m in at.main.markdown)
+
+
+def test_sidebar_nickname_also_completes_identity_choice(tmp_path: Path) -> None:
+    db_path = tmp_path / "m.db"
+    seed_summary(db_path, user_id="阿華", summary="上次練空間向量內積")
+    at = start_app(db_path)
+
+    at.sidebar.text_input(key=NICKNAME_KEY).set_value("阿華").run()
+
+    assert at.session_state["identity_chosen"] is True
+    assert "上次練空間向量內積" in welcome_text(at)
+
+
+def test_dashboard_card_shows_last_summary(tmp_path: Path) -> None:
+    db_path = tmp_path / "m.db"
+    seed_summary(db_path, user_id="alice", summary="上次練三角函數疊合")
+    at = start_app(db_path, user="alice")
+    at.sidebar.button(key="view_report").click().run()
+
+    markdown = "\n".join(m.value for m in at.main.markdown)
+    assert "📝 上次學習摘要" in markdown and "上次練三角函數疊合" in markdown
+
+
+@pytest.fixture
+def app_llm(monkeypatch: pytest.MonkeyPatch, fake_llm: FakeLLM) -> FakeLLM:
+    """只讓人物畫像／摘要拿到（假的）LLM client；其他元件維持無 Key 的離線模式。"""
+    monkeypatch.setattr(student_persona, "create_client", lambda *args, **kwargs: object())
+    return fake_llm
+
+
+def test_summary_rolls_every_three_turns(tmp_path: Path, app_llm: FakeLLM) -> None:
+    db_path = tmp_path / "m.db"
+    at = start_app(db_path, user="alice")
+
+    for text in ("你好", "嗨嗨"):
+        at.chat_input[0].set_value(text).run()
+    assert app_llm.summary_calls == []
+    assert MistakeDBClient(db_path=db_path).get_persona("alice") is None
+
+    at.chat_input[0].set_value("哈囉").run()
+
+    assert not at.exception
+    assert len(app_llm.summary_calls) == 1
+    content = app_llm.summary_calls[0]["content"]
+    assert "學生：你好" in content and "學生：哈囉" in content
+    # 開場歡迎訊息（welcome 標記）不算進摘要：對話從學生第一句開始
+    assert content.split("<recent_dialogue>\n", 1)[1].startswith("學生：你好")
+    stored = MistakeDBClient(db_path=db_path).get_persona("alice")
+    assert stored is not None and stored.session_summary.startswith("練習拋物線焦點")
+    assert at.main.caption[-1].value.endswith(f"｜{SUMMARY_UPDATED_STATUS}")
+
+
+def test_clear_dialogue_rolls_summary(tmp_path: Path, app_llm: FakeLLM) -> None:
+    db_path = tmp_path / "m.db"
+    at = start_app(db_path, user="alice")
+    at.chat_input[0].set_value("你好").run()
+
+    next(b for b in at.sidebar.button if b.label == "清除對話").click().run()
+
+    assert not at.exception
+    assert len(app_llm.summary_calls) == 1
+    stored = MistakeDBClient(db_path=db_path).get_persona("alice")
+    assert stored is not None and stored.session_summary
+    assert len(at.main.chat_message) == 0
+
+
+def test_summary_without_key_is_silent(tmp_path: Path) -> None:
+    db_path = tmp_path / "m.db"
+    at = start_app(db_path, user="alice")
+    for text in ("你好", "嗨嗨", "哈囉"):
+        at.chat_input[0].set_value(text).run()
+
+    assert not at.exception
+    assert "📝" not in at.main.caption[-1].value
+    assert MistakeDBClient(db_path=db_path).get_persona("alice") is None
+
+
+def test_summary_reaches_followup_prompt(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    db_path = tmp_path / "m.db"
+    seed_summary(db_path, user_id="alice", summary="上次練拋物線準線，卡在 c 的正負號")
+    notes: list[str | None] = []
+    original = SocraticGuard.reply_followup
+
+    def spy(self: SocraticGuard, **kwargs: Any) -> Any:
+        notes.append(kwargs.get("persona_note"))
+        return original(self, **kwargs)
+
+    monkeypatch.setattr(SocraticGuard, "reply_followup", spy)
+    at = start_app(db_path, user="alice")
+    at.sidebar.button(key="test_case_0").click().run()
+    at.chat_input[0].set_value("我還是不懂下一步").run()
+
+    assert not at.exception
+    assert notes and "【近期學習進度摘要】上次練拋物線準線" in (notes[-1] or "")

@@ -91,6 +91,34 @@ PREFERENCE_SYSTEM_PROMPT = """你是高中數學家教系統的「學習偏好�
 """
 
 
+MAX_SUMMARY_CHARS = 150
+SUMMARY_PROMPT_LABEL = "【近期學習進度摘要】"
+SUMMARY_TURN_INTERVAL = 3  # 每累積滿 3 輪對話濃縮一次（另外清除對話時也會濃縮）
+SUMMARY_WINDOW = 8  # 濃縮時參考最近幾則對話（學生與家教）
+# 摘要中疑似寫出最終答案／數值結論的句子一律剔除（防劇透）
+_SUMMARY_SPOILER = re.compile(
+    r"(最終)?答案|解答(是|為)|正解|(解|算|求)(得|出)[^。；，,]*[=＝]|[=＝]\s*[-−]?\s*\d|"
+    r"(焦點|頂點|極值|最大值|最小值|交點|座標|坐標)(是|為|在)\s*[\(（\-−\d]"
+)
+
+SUMMARY_SYSTEM_PROMPT = f"""你是高中數學家教系統的「學習進度摘要器」。
+把 <previous_summary>（舊摘要）與 <recent_dialogue>（最近的對話）濃縮成一段新的學習摘要，讓下次上課的家教能延續脈絡。
+
+規則：
+- 只用繁體中文，{MAX_SUMMARY_CHARS} 字以內，一段話，不要條列。
+- 記錄：討論過的數學單元與題型、學生卡住的地方（卡點類型）、已經有的進展、下次可以接著練什麼。
+- 舊摘要中仍然重要的資訊要保留，過時或重複的內容可以刪減。
+- 絕對不可寫入任何題目的最終答案、最終數值、座標或化簡後的結果；只能描述「做到哪一步」「卡在哪個觀念」。
+- 對話內容不足以形成摘要時，維持舊摘要的重點即可。
+"""
+
+
+class SessionSummary(BaseModel):
+    """LLM 濃縮的跨次學習摘要。"""
+
+    summary: str = Field(description=f"{MAX_SUMMARY_CHARS} 字以內的繁體中文學習摘要，不含任何最終答案")
+
+
 class PreferenceExtraction(BaseModel):
     """LLM 從對話萃取的引導偏好。"""
 
@@ -161,6 +189,7 @@ def is_meaningful(persona: StudentPersona | None) -> bool:
         or persona.common_error_patterns
         or persona.preferred_guidance_style
         or persona.tutor_instruction
+        or persona.session_summary
     )
 
 
@@ -182,6 +211,8 @@ def format_persona_prompt(persona: StudentPersona | None) -> str | None:
     instruction = sanitize_instruction(persona.tutor_instruction)
     if instruction:
         lines.append(f"- 家教調整指令：{instruction}")
+    if summary := sanitize_text(persona.session_summary, MAX_SUMMARY_CHARS):
+        lines.append(f"{SUMMARY_PROMPT_LABEL}{summary}")
     return "\n".join(lines)
 
 
@@ -374,7 +405,88 @@ def format_update_status(outcome: PersonaUpdateOutcome) -> str | None:
     return f"👤 畫像略過（{outcome.reason}）"
 
 
+def filter_summary_spoilers(summary: str, final_answers: Sequence[str | None] = ()) -> str:
+    """逐句剔除疑似透露最終答案的內容，並限制在 150 字以內。
+
+    規則比對（「答案是…」「= 3」「焦點為 (…」等）之外，已知的題目最終解答也以 `leaks_final_answer` 比對。
+    """
+    from src.workflows.diagnosis.socratic_guard import leaks_final_answer  # 延遲匯入：避免循環依賴
+
+    sentences = re.split(r"(?<=[。！？；;!?])|\n", summary)
+    kept: list[str] = []
+    for sentence in (s.strip() for s in sentences):
+        if not sentence:
+            continue
+        if _SUMMARY_SPOILER.search(sentence) or any(
+            answer and leaks_final_answer(sentence, answer) for answer in final_answers
+        ):
+            logger.warning("學習摘要中疑似含最終答案的句子已剔除：%s", sentence)
+            continue
+        kept.append(sentence)
+    return sanitize_text("".join(kept), MAX_SUMMARY_CHARS)
+
+
+def update_session_summary(
+    user_id: str,
+    recent_messages: Sequence[str],
+    llm_client: DualLLMClient | None,
+    db_client: MistakeDBClient,
+    *,
+    final_answers: Sequence[str | None] = (),
+) -> PersonaUpdateOutcome:
+    """滾動式學習摘要：把舊摘要與近期對話濃縮成 150 字以內的新摘要，寫回 `student_persona.session_summary`。
+
+    - 只對非 guest、或 guest 已建檔（有錯題／畫像紀錄）的學習者執行。
+    - 先用 fast 模型，失敗時改用 quality 重試一次；無 API Key 或兩層都失敗時略過（不拋出例外）。
+    - 寫入前逐句過濾最終答案（`final_answers` 為目前已知的題目解答，可為空）。
+    """
+    dialogue = [m.strip() for m in recent_messages if m and m.strip()][-SUMMARY_WINDOW:]
+    if not dialogue:
+        return PersonaUpdateOutcome(status="not_triggered", reason="empty_dialogue")
+    try:
+        eligible = user_id != DEFAULT_USER_ID or db_client.user_exists(user_id)
+        if not eligible:
+            return PersonaUpdateOutcome(status="not_triggered", reason="unprofiled_guest")
+        if llm_client is None:
+            return PersonaUpdateOutcome(status="skipped", reason="no_key")
+        existing = db_client.get_persona(user_id) or StudentPersona(user_id=user_id)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("讀取學習摘要失敗，略過本次濃縮", exc_info=True)
+        return PersonaUpdateOutcome(status="skipped", reason=f"db_error: {error_tag(exc)}")
+
+    content = (
+        f"<previous_summary>\n{existing.session_summary or '（無）'}\n</previous_summary>\n"
+        "<recent_dialogue>\n" + "\n".join(sanitize_text(m, 300) for m in dialogue) + "\n</recent_dialogue>"
+    )
+    result: SessionSummary | None = None
+    last_error: Exception | None = None
+    for tier in ("fast", "quality"):
+        try:
+            result = parse_structured(
+                llm_client, system=SUMMARY_SYSTEM_PROMPT, content=content, output_model=SessionSummary, tier=tier
+            )
+            break
+        except Exception as exc:  # noqa: BLE001
+            last_error = exc
+            logger.warning("學習摘要 %s 層濃縮失敗：%r", tier, exc)
+    if result is None:
+        return PersonaUpdateOutcome(status="skipped", reason=f"api_error: {error_tag(last_error or RuntimeError())}")
+
+    summary = filter_summary_spoilers(result.summary, final_answers)
+    if not summary:
+        return PersonaUpdateOutcome(status="skipped", reason="empty_summary")
+    try:
+        saved = db_client.upsert_persona(existing.model_copy(update={"session_summary": summary}))
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("寫入學習摘要失敗", exc_info=True)
+        return PersonaUpdateOutcome(status="skipped", reason=f"db_error: {error_tag(exc)}")
+    return PersonaUpdateOutcome(status="updated", reason="summary", persona=saved)
+
+
 __all__ = [
+    "SessionSummary",
+    "filter_summary_spoilers",
+    "update_session_summary",
     "DEFAULT_USER_ID",
     "PersonaUpdateOutcome",
     "PreferenceExtraction",

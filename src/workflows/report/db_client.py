@@ -43,6 +43,7 @@ _PERSONA_COLUMNS = (
     "preferred_guidance_style",
     "tutor_instruction",
     "interaction_count",
+    "session_summary",
     "created_at",
     "updated_at",
 )
@@ -76,6 +77,7 @@ class StudentPersona(BaseModel):
     preferred_guidance_style: str = Field(default="", description="從對話互動萃取的引導偏好")
     tutor_instruction: str = Field(default="", description="給 AI 家教的簡短教學調整指令")
     interaction_count: int = Field(default=0, description="畫像累計更新次數")
+    session_summary: str = Field(default="", description="跨次滾動式學習摘要（150 字以內，不含最終答案）")
     created_at: str = Field(default_factory=_utc_now, description="建立時間 (UTC)")
     updated_at: str = Field(default_factory=_utc_now, description="最後更新時間 (UTC)")
 
@@ -347,10 +349,15 @@ class MistakeDBClient:
                     tutor_instruction TEXT NOT NULL DEFAULT '',
                     interaction_count INTEGER NOT NULL DEFAULT 0,
                     created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
+                    updated_at TEXT NOT NULL,
+                    session_summary TEXT NOT NULL DEFAULT ''
                 )
                 """
             )
+            # 舊版畫像表沒有 session_summary：安全補上欄位，既有畫像保留、摘要預設為空字串
+            persona_columns = {row["name"] for row in conn.execute("PRAGMA table_info(student_persona)").fetchall()}
+            if "session_summary" not in persona_columns:
+                conn.execute("ALTER TABLE student_persona ADD COLUMN session_summary TEXT NOT NULL DEFAULT ''")
 
     # ----- 錯題紀錄 -----
 

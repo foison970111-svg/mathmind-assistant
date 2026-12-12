@@ -1703,3 +1703,84 @@ def test_concept_failure_falls_back_to_default(monkeypatch: pytest.MonkeyPatch) 
     assert not at.exception
     assert DEFAULT_RESPONSES[WorkflowIntent.CONCEPT_RAG] in markdown_values(at)
     assert "檢索失敗" in at.main.caption[-1].value
+
+
+# ---------- 進場「二選一」身分選擇卡 ----------
+
+from app import (  # noqa: E402
+    GUEST_MODE_LABEL,
+    IDENTITY_EMPTY_ERROR,
+    IDENTITY_INPUT_KEY,
+    IDENTITY_START_LABEL,
+    IDENTITY_TITLE,
+    NICKNAME_HINT,
+    NICKNAME_KEY,
+)
+
+
+def identity_card_shown(at: AppTest) -> bool:
+    return any(IDENTITY_TITLE in m.value for m in at.main.markdown)
+
+
+def test_identity_card_shown_on_first_visit_with_hints() -> None:
+    at = start_app()
+
+    assert not at.exception
+    assert at.session_state["identity_chosen"] is False
+    assert identity_card_shown(at)
+    assert at.text_input(key=IDENTITY_INPUT_KEY).label == "輸入你的專屬暱稱"
+    assert at.button(key="identity_start").label == IDENTITY_START_LABEL
+    assert at.button(key="identity_guest").label == GUEST_MODE_LABEL
+    assert NICKNAME_HINT in [c.value for c in at.main.caption]  # 卡片內保留暱稱記憶提醒
+    assert NICKNAME_HINT in [c.value for c in at.sidebar.caption]  # 側欄提醒也仍在
+    assert len(at.chat_input) == 1  # 不阻擋對話
+
+
+def test_guest_mode_button_enters_main_screen() -> None:
+    at = start_app()
+    at.button(key="identity_guest").click().run()
+
+    assert not at.exception
+    assert at.session_state["identity_chosen"] is True
+    assert at.session_state["user_id"] == "guest"
+    assert not identity_card_shown(at)
+    assert at.sidebar.text_input(key=NICKNAME_KEY).value == ""  # 側欄仍可隨時設定暱稱
+
+
+@pytest.mark.parametrize("nickname", ["", "   ", "guest"])
+def test_identity_start_rejects_empty_or_guest(nickname: str) -> None:
+    at = start_app()
+    at.text_input(key=IDENTITY_INPUT_KEY).set_value(nickname).run()
+    at.button(key="identity_start").click().run()
+
+    assert at.session_state["identity_chosen"] is False
+    assert IDENTITY_EMPTY_ERROR in [e.value for e in at.main.error]
+    assert identity_card_shown(at)
+
+
+def test_identity_start_with_new_nickname() -> None:
+    at = start_app()
+    at.text_input(key=IDENTITY_INPUT_KEY).set_value(" 小美 ").run()
+    at.button(key="identity_start").click().run()
+
+    assert not at.exception
+    assert at.session_state["user_id"] == "小美"
+    assert "小美" in str(at.query_params.get("user"))
+    assert not identity_card_shown(at)
+    assert "已為『小美』建立全新專屬檔案！" in at.sidebar.success[0].value
+
+
+def test_url_user_param_skips_identity_card() -> None:
+    at = AppTest.from_file(APP_PATH, default_timeout=30)
+    at.session_state["report_db_path"] = str(_report_db_path)
+    at.query_params["user"] = "小明"
+    at.run()
+
+    assert at.session_state["identity_chosen"] is True
+    assert not identity_card_shown(at)
+
+
+def test_identity_card_hidden_on_dashboard() -> None:
+    at = start_app()
+    at.sidebar.button(key="view_report").click().run()
+    assert not identity_card_shown(at)

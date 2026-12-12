@@ -22,11 +22,14 @@ from src.core.llm_client import get_api_key, has_api_key
 from src.core.ocr_engine import OCREngine, OCRResult
 from src.core.student_persona import (
     OBSERVATION_WINDOW,
+    SUMMARY_TURN_INTERVAL,
+    SUMMARY_WINDOW,
     StudentPersonaEngine,
     error_tag,
     format_update_status,
     is_meaningful,
     teaching_strategy,
+    update_session_summary,
 )
 from src.workflows.concept_rag.workflow import ConceptRAGWorkflow
 from src.workflows.diagnosis.draft_correction import (
@@ -188,6 +191,23 @@ NICKNAME_EXISTS_TEMPLATE = (
     "若是新使用者，為避免紀錄混在一起，建議改用其他專屬暱稱。"
 )
 NICKNAME_NEW_TEMPLATE = "✨ 已為『{nickname}』建立全新專屬檔案！"
+# 進場「二選一」身分選擇卡
+IDENTITY_CHOSEN_KEY = "identity_chosen"
+IDENTITY_INPUT_KEY = "identity_nickname_input"
+IDENTITY_ERROR_KEY = "identity_input_error"
+IDENTITY_TITLE = "👋 歡迎來到 MathMind！請選擇使用方式"
+IDENTITY_INPUT_LABEL = "輸入你的專屬暱稱"
+IDENTITY_START_LABEL = "🚀 使用此暱稱開始"
+IDENTITY_EMPTY_ERROR = "請先輸入你的專屬暱稱（不可為空白，也不可使用 guest）。"
+IDENTITY_NEW_PREVIEW_TEMPLATE = "✨ 『{nickname}』目前沒有任何紀錄，按下「🚀 使用此暱稱開始」就會為你建立全新專屬檔案！"
+GUEST_MODE_LABEL = "👤 以訪客模式繼續"
+GUEST_MODE_HINT = (
+    "不需要暱稱，直接開始提問。訪客模式的紀錄存在共用的 guest 檔案；"
+    "之後隨時可以在左側欄「👤 學習者暱稱」設定或切換成自己的暱稱。"
+)
+NICKNAME_SUMMARY_NOTE = "📝 也會一併載入你的上次學習摘要，AI 家教會延續上次的進度。"
+WELCOME_BACK_TEMPLATE = "👋 歡迎回來，**{nickname}**！上次學習摘要：{summary}"
+SUMMARY_UPDATED_STATUS = "📝 學習摘要已更新"
 PERSONA_TURNS_KEY = "persona_dialogue_turns"  # {暱稱: 本工作階段對話輪數}，供每 3 輪定期觀察
 STYLE_TIPS_LABEL = "💡 想要調整 AI 的教學節奏或風格？點我看推薦關鍵字"
 STYLE_TIPS_MARKDOWN = (
@@ -361,14 +381,101 @@ def set_user_query_param(user_id: str) -> None:
         logger.warning("無法同步網址參數 user", exc_info=True)
 
 
-def sync_nickname() -> None:
-    """暱稱輸入框 on_change：切換學習者並同步網址參數；新暱稱的歸檔防重複紀錄重新計算。"""
-    user_id = normalize_nickname(st.session_state.get(NICKNAME_KEY))
+def stored_summary(user_id: str) -> str:
+    """該學習者上次的滾動式學習摘要；沒有或讀取失敗時為空字串。"""
+    try:
+        persona = get_persona_engine().get(user_id)
+    except Exception:  # noqa: BLE001
+        logger.warning("讀取學習摘要失敗", exc_info=True)
+        return ""
+    return persona.session_summary.strip() if persona is not None else ""
+
+
+def apply_welcome_message(user_id: str) -> None:
+    """依目前學習者更新開場歡迎訊息：既有暱稱且有上次學習摘要時，在歡迎語前加上「歡迎回來」與摘要。"""
+    messages = st.session_state.get("messages") or []
+    if not messages or not messages[0].get("welcome"):
+        return  # 對話已清除或開場訊息不在了：不改動
+    summary = stored_summary(user_id) if user_id != DEFAULT_USER_ID else ""
+    welcome = DEFAULT_RESPONSES[WorkflowIntent.GENERAL_CHAT]
+    if summary:
+        welcome = f"{WELCOME_BACK_TEMPLATE.format(nickname=user_id, summary=summary)}\n\n{welcome}"
+    messages[0]["content"] = welcome
+
+
+def switch_user(user_id: str) -> None:
+    """切換目前學習者：同步網址參數與側欄暱稱、標記已選擇身分，並更新開場歡迎訊息。"""
     if user_id != current_user_id():
         st.session_state.archived_image_hashes = set()
         st.session_state.archived_practice_ids = set()
     st.session_state.user_id = user_id
+    st.session_state[NICKNAME_KEY] = "" if user_id == DEFAULT_USER_ID else user_id
+    st.session_state[IDENTITY_CHOSEN_KEY] = True
     set_user_query_param(user_id)
+    apply_welcome_message(user_id)
+
+
+def sync_nickname() -> None:
+    """側欄暱稱輸入框 on_change：切換學習者（等同完成進場身分選擇）。"""
+    switch_user(normalize_nickname(st.session_state.get(NICKNAME_KEY)))
+
+
+def confirm_identity() -> None:
+    """進場選擇卡「🚀 使用此暱稱開始」on_click：暱稱不可為空或 guest。"""
+    user_id = normalize_nickname(st.session_state.get(IDENTITY_INPUT_KEY))
+    if user_id == DEFAULT_USER_ID:
+        st.session_state[IDENTITY_ERROR_KEY] = True
+        return
+    st.session_state[IDENTITY_ERROR_KEY] = False
+    switch_user(user_id)
+
+
+def choose_guest() -> None:
+    """進場選擇卡「👤 以訪客模式繼續」on_click。"""
+    st.session_state[IDENTITY_ERROR_KEY] = False
+    switch_user(DEFAULT_USER_ID)
+
+
+def render_identity_selector() -> None:
+    """進場「二選一」身分選擇卡：建立／載入專屬學習檔案，或以訪客模式快速體驗（不阻擋對話）。"""
+    with st.container(border=True):
+        st.markdown(f"### {IDENTITY_TITLE}")
+        profile_col, guest_col = st.columns(2)
+        with profile_col:
+            st.markdown("**🔐 建立／載入專屬學習檔案**")
+            st.text_input(
+                IDENTITY_INPUT_LABEL,
+                key=IDENTITY_INPUT_KEY,
+                max_chars=MAX_NICKNAME_LENGTH,
+                placeholder="例如：小明-高二",
+            )
+            st.caption(NICKNAME_HINT)
+            candidate = normalize_nickname(st.session_state.get(IDENTITY_INPUT_KEY))
+            if candidate != DEFAULT_USER_ID:
+                render_identity_preview(candidate)
+            if st.session_state.get(IDENTITY_ERROR_KEY):
+                st.error(IDENTITY_EMPTY_ERROR)
+            st.button(IDENTITY_START_LABEL, key="identity_start", on_click=confirm_identity, type="primary")
+        with guest_col:
+            st.markdown("**⚡ 免註冊快速體驗**")
+            st.caption(GUEST_MODE_HINT)
+            st.button(GUEST_MODE_LABEL, key="identity_guest", on_click=choose_guest)
+
+
+def render_identity_preview(candidate: str) -> None:
+    """選擇卡內的重複暱稱即時檢測：已有紀錄 → 提示會載入歷史錯題、畫像與上次學習摘要；新暱稱 → 建立新檔案。"""
+    try:
+        existed = get_report_workflow().db_client.user_exists(candidate)
+    except Exception:  # noqa: BLE001
+        logger.warning("查詢暱稱是否已存在失敗", exc_info=True)
+        return
+    if existed:
+        message = NICKNAME_EXISTS_TEMPLATE.format(nickname=candidate)
+        if stored_summary(candidate):
+            message += NICKNAME_SUMMARY_NOTE
+        st.warning(message)
+    else:
+        st.success(IDENTITY_NEW_PREVIEW_TEMPLATE.format(nickname=candidate))
 
 
 def nickname_existed(user_id: str) -> bool | None:
@@ -434,21 +541,66 @@ def recent_student_messages(user_text: str, window: int = OBSERVATION_WINDOW) ->
     return [*previous, user_text][-window:]
 
 
-def learn_preferences(user_text: str) -> str | None:
-    """軌道 B：對話中更新引導偏好，回傳狀態列提示（本輪沒有觸發分析時為 None）。
-
-    命中偏好訊號詞時立即分析；另外每位學習者的對話輪數達 3 的倍數時做一次定期背景觀察。
-    輪數以本次工作階段、依暱稱分別累計（切換暱稱不會混算）。
-    失敗不影響主回覆，但會以「👤 畫像略過（原因）」顯示在狀態列，方便即時排查。
-    """
+def next_dialogue_turn() -> int:
+    """目前學習者在本次工作階段的對話輪數 +1 並回傳（依暱稱分別累計，切換暱稱不會混算）。"""
     user_id = current_user_id()
     turns: dict[str, int] = st.session_state.setdefault(PERSONA_TURNS_KEY, {})
     turns[user_id] = turns.get(user_id, 0) + 1
+    return turns[user_id]
+
+
+def known_final_answers() -> list[str]:
+    """目前已知的題目最終解答（討論中的題目、作答中的相似題），供學習摘要過濾劇透。"""
+    answers: list[str | None] = []
+    if (problem := st.session_state.get("active_problem")) is not None:
+        answers.append(problem.final_answer)
+    if (session := st.session_state.get("practice_session")) is not None:
+        answers.append(session.current.final_answer)
+    return [answer for answer in answers if answer]
+
+
+def summary_dialogue_lines() -> list[str]:
+    """最近的對話（學生與家教），轉成摘要濃縮用的文字行；不含開場歡迎訊息。"""
+    lines = [
+        f"{'學生' if msg['role'] == 'user' else '家教'}：{msg['content']}"
+        for msg in st.session_state.get("messages", [])
+        if msg["role"] in ("user", "assistant") and not msg.get("welcome")
+    ]
+    return lines[-SUMMARY_WINDOW:]
+
+
+def refresh_session_summary() -> str | None:
+    """滾動式學習摘要：把舊摘要與近期對話濃縮後寫回資料庫；成功時回傳狀態列提示，略過或失敗時為 None（靜默）。"""
+    lines = summary_dialogue_lines()
+    if not any(line.startswith("學生：") for line in lines):
+        return None
+    try:
+        engine = get_persona_engine()
+        outcome = update_session_summary(
+            current_user_id(), lines, engine.client, engine.db_client, final_answers=known_final_answers()
+        )
+    except Exception:  # noqa: BLE001 — 摘要只是加分項，失敗不影響對話
+        logger.warning("學習摘要濃縮發生未預期錯誤", exc_info=True)
+        return None
+    if outcome.status != "updated":
+        if outcome.status == "skipped":
+            logger.warning("學習摘要略過：%s", outcome.reason)
+        return None
+    return SUMMARY_UPDATED_STATUS
+
+
+def learn_preferences(user_text: str, turn_count: int) -> str | None:
+    """軌道 B：對話中更新引導偏好，回傳狀態列提示（本輪沒有觸發分析時為 None）。
+
+    命中偏好訊號詞時立即分析；另外每位學習者的對話輪數達 3 的倍數時做一次定期背景觀察。
+    失敗不影響主回覆，但會以「👤 畫像略過（原因）」顯示在狀態列，方便即時排查。
+    """
+    user_id = current_user_id()
     try:
         outcome = get_persona_engine().update_preferences(
             user_id,
             user_text,
-            turn_count=turns[user_id],
+            turn_count=turn_count,
             recent_messages=recent_student_messages(user_text),
         )
     except Exception as exc:  # noqa: BLE001 — 防禦性保底，update_preferences 正常不會拋出
@@ -460,7 +612,8 @@ def learn_preferences(user_text: str) -> str | None:
 def init_session() -> None:
     if "messages" not in st.session_state:
         st.session_state.messages = [
-            {"role": "assistant", "content": DEFAULT_RESPONSES[WorkflowIntent.GENERAL_CHAT]}
+            # welcome 標記：載入既有暱稱時可改寫為「歡迎回來＋上次學習摘要」，也不會被算進摘要內容
+            {"role": "assistant", "content": DEFAULT_RESPONSES[WorkflowIntent.GENERAL_CHAT], "welcome": True}
         ]
     if "ocr_result" not in st.session_state:
         st.session_state.ocr_result = None
@@ -494,6 +647,12 @@ def init_session() -> None:
         except Exception:  # noqa: BLE001
             from_url = None
         st.session_state.user_id = normalize_nickname(from_url)
+        # 書籤網址已帶 ?user=暱稱：視同已選擇身分，不再顯示進場選擇卡，並載入上次學習摘要
+        st.session_state[IDENTITY_CHOSEN_KEY] = bool((from_url or "").strip())
+        if st.session_state[IDENTITY_CHOSEN_KEY]:
+            apply_welcome_message(st.session_state.user_id)
+    if IDENTITY_CHOSEN_KEY not in st.session_state:
+        st.session_state[IDENTITY_CHOSEN_KEY] = False
 
 
 def sync_auto_archive() -> None:
@@ -545,6 +704,9 @@ def render_sidebar() -> OCRResult | None:
         uploaded = st.file_uploader("支援 PNG / JPG", type=["png", "jpg", "jpeg"])
 
         if st.button("清除對話"):
+            # 清除前先把這段對話濃縮進滾動式學習摘要，下次回來仍能接續
+            with st.spinner("正在整理這段對話的學習摘要..."):
+                refresh_session_summary()
             st.session_state.messages = []
             st.session_state.active_problem = None
             st.session_state.practice_session = None
@@ -1062,6 +1224,8 @@ def render_persona_card() -> None:
                 f"- **互動風格偏好**：{persona.preferred_guidance_style or '尚未從對話中觀察到'}",
                 f"- **AI 目前調整的教學策略**：{teaching_strategy(persona) or '維持蘇格拉底式提問引導'}",
             ]
+            if persona.session_summary.strip():
+                lines.append(f"- **📝 上次學習摘要**：{persona.session_summary.strip()}")
             st.markdown(normalize_math_display("\n".join(lines)))
             st.caption(f"畫像已更新 {persona.interaction_count} 次｜最後更新：{persona.updated_at}（UTC）")
         with st.expander(STYLE_TIPS_LABEL):
@@ -1516,16 +1680,27 @@ def handle_input(user_text: str, ocr_result: OCRResult | None) -> None:
         # 尚無討論中的題目：有 API Key 時由 LLM 針對輸入引導，否則退回預設招呼
         reply = run_free_chat(user_text, debug)
 
+    turn = 0
     if decision.intent != WorkflowIntent.REPORT:
+        turn = next_dialogue_turn()
         # 軌道 B：每一輪學生發言都檢查偏好（不論分流到追問、觀念、診斷或一般對話），
         # 例如「講一下公式怎麼來的」會被分到觀念聯想，但同樣帶有引導偏好；結果附在狀態列方便排查
-        if status := learn_preferences(user_text):
-            reply["debug"] = f"{reply['debug']}｜{status}" if reply.get("debug") else status
+        if status := learn_preferences(user_text, turn):
+            append_status(reply, status)
 
     st.session_state.messages.append({"role": "user", "content": user_text})
     st.session_state.messages.append(reply)
     if archive_reply is not None:
         st.session_state.messages.append(archive_reply)
+
+    # 滾動式學習摘要：每累積滿 3 輪對話濃縮一次（本輪問答已寫入對話紀錄後再濃縮）
+    if turn and turn % SUMMARY_TURN_INTERVAL == 0 and (status := refresh_session_summary()):
+        append_status(reply, status)
+
+
+def append_status(reply: dict[str, object], status: str) -> None:
+    """把畫像／摘要狀態附在回覆的狀態列（debug caption）之後。"""
+    reply["debug"] = f"{reply['debug']}｜{status}" if reply.get("debug") else status
 
 
 def main() -> None:
@@ -1545,6 +1720,10 @@ def main() -> None:
         render_records_panel(records_panel)
         render_report_dashboard()
         return
+
+    if not st.session_state[IDENTITY_CHOSEN_KEY]:
+        # 進場「二選一」身分選擇卡（只在糾錯對話視圖顯示；不阻擋對話，未選擇前以 guest 身分使用）
+        render_identity_selector()
 
     user_text = st.chat_input("說說你卡在哪裡，或問一個數學觀念...")
 
