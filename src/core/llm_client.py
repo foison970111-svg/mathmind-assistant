@@ -8,7 +8,7 @@
 
 任務分級（`tier`）：`quality`（預設，教學互動與診斷）用高品質主力模型；`fast`（意圖分流）用輕量模型。
 
-Gemini 穩定度：單次呼叫逾時 25 秒；遇到暫時性錯誤（429 / 5xx / 逾時 / 連線失敗）或模型不存在（404）時，
+Gemini 穩定度：預設關閉內部思考（thinking_budget=0，模型不支援時自動忽略）；單次呼叫逾時 25 秒；遇到暫時性錯誤（429 / 5xx / 逾時 / 連線失敗）或模型不存在（404）時，
 不對同一顆模型重試，0.1 秒後立即切換下一顆候補；候補全數暫時失敗且設有 `ANTHROPIC_API_KEY` 時，
 由 Claude 跨廠牌接手；仍失敗才拋出 `LLMResponseError`。
 """
@@ -56,6 +56,11 @@ FALLBACK_BETA = "server-side-fallback-2026-07-01"
 GEMINI_TIMEOUT_SECONDS = 25.0
 GEMINI_RETRY_DELAY_SECONDS = 0.1
 CLAUDE_FALLBACK_TIMEOUT_SECONDS = 60.0  # 跨廠牌接手時的 Claude 呼叫上限（結構化長輸出需要較長時間）
+
+# 關閉內部思考：避免 gemini-3.5-flash 在尖峰時段思考過久而觸發 504 DEADLINE_EXCEEDED。
+# 不支援此設定的模型（回傳 400）會自動改用不帶 thinking_config 的請求，並記住以免下次再浪費一次呼叫。
+GEMINI_THINKING_BUDGET = 0
+_THINKING_UNSUPPORTED_MODELS: set[str] = set()
 
 TRANSIENT_STATUS_CODES = frozenset({408, 429, 500, 502, 503, 504})
 MODEL_UNAVAILABLE_CODES = frozenset({404})
@@ -208,6 +213,40 @@ def _parse_gemini_with_fallback(
             raise LLMResponseError(f"{busy}；Claude 備援也失敗：{exc}") from exc
 
 
+def _gemini_config(system: str, output_model: type[BaseModel], *, with_thinking_budget: bool) -> Any:
+    from google.genai import types
+
+    return types.GenerateContentConfig(
+        system_instruction=system,
+        response_mime_type="application/json",
+        response_schema=output_model,
+        http_options=types.HttpOptions(timeout=int(GEMINI_TIMEOUT_SECONDS * 1000)),  # 毫秒
+        thinking_config=(
+            types.ThinkingConfig(thinking_budget=GEMINI_THINKING_BUDGET) if with_thinking_budget else None
+        ),
+    )
+
+
+def _is_thinking_config_rejected(exc: BaseException) -> bool:
+    """模型不支援 thinking_budget 設定時，API 回 400 且訊息提到 thinking。"""
+    return _status_code(exc) == 400 and "thinking" in str(exc).lower()
+
+
+def _generate_gemini(client: DualLLMClient, model: str, contents: list[Any], system: str, output_model: type[T]) -> Any:
+    """呼叫單一 Gemini 模型；預設關閉內部思考，模型不支援時安全忽略該設定（同一顆模型改用一般請求）。"""
+    generate = client.sdk_client.models.generate_content
+    if model not in _THINKING_UNSUPPORTED_MODELS:
+        config = _gemini_config(system, output_model, with_thinking_budget=True)
+        try:
+            return generate(model=model, contents=contents, config=config)
+        except Exception as exc:
+            if not _is_thinking_config_rejected(exc):
+                raise
+            logger.warning("Gemini 模型 %s 不支援 thinking_budget，改用預設思考設定：%s", model, exc)
+            _THINKING_UNSUPPORTED_MODELS.add(model)
+    return generate(model=model, contents=contents, config=_gemini_config(system, output_model, with_thinking_budget=False))
+
+
 def _parse_gemini(
     client: DualLLMClient,
     *,
@@ -216,15 +255,7 @@ def _parse_gemini(
     output_model: type[T],
     tier: Tier = "quality",
 ) -> T:
-    from google.genai import types
-
     gemini_contents = _convert_content_to_gemini_parts(content)
-    config = types.GenerateContentConfig(
-        system_instruction=system,
-        response_mime_type="application/json",
-        response_schema=output_model,
-        http_options=types.HttpOptions(timeout=int(GEMINI_TIMEOUT_SECONDS * 1000)),  # 毫秒
-    )
     models = gemini_models(tier)
     errors: list[str] = []
     last_error: Exception | None = None
@@ -232,7 +263,7 @@ def _parse_gemini(
         if index > 0:
             _backoff(GEMINI_RETRY_DELAY_SECONDS)  # 不對同一顆模型重試，0.1 秒後直接換下一顆
         try:
-            response = client.sdk_client.models.generate_content(model=model, contents=gemini_contents, config=config)
+            response = _generate_gemini(client, model, gemini_contents, system, output_model)
         except Exception as exc:
             if not is_retryable_gemini_error(exc):
                 raise LLMResponseError(f"Gemini API 呼叫失敗（{model}）：{exc}") from exc
