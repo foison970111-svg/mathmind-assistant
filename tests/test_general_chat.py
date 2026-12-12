@@ -248,7 +248,7 @@ def test_gemini_503_switches_to_fallback_model(backoffs: list[float]) -> None:
     result = parse_structured(client, system="s", content="hi", output_model=FreeChatResponse)
 
     assert result == OK
-    assert models.models_called == ["gemini-2.5-flash", "gemini-3.5-flash"]  # quality 級候補順序
+    assert models.models_called == ["gemini-3.5-flash-lite", "gemini-3.5-flash"]  # quality 級候補順序
     assert len(backoffs) == 1 and backoffs[0] > 0  # 切換前有短暫等待
 
 
@@ -257,27 +257,27 @@ def test_gemini_503_switches_to_fallback_model(backoffs: list[float]) -> None:
     [server_error(429, "RESOURCE_EXHAUSTED"), TimeoutError("read timed out"), server_error(404, "NOT_FOUND")],
 )
 def test_gemini_transient_errors_fall_through_models(backoffs: list[float], error: Exception) -> None:
-    client, models = gemini_client([error, server_error(503, "UNAVAILABLE"), {"reply": "ok"}])
+    client, models = gemini_client([error, {"reply": "ok"}])
 
     result = parse_structured(client, system="s", content="hi", output_model=FreeChatResponse)
 
     assert result == OK  # dict 也會被驗證成 Pydantic 模型
-    assert models.models_called == ["gemini-2.5-flash", "gemini-3.5-flash", "gemini-3-flash"]
-    assert len(backoffs) == 2
+    assert models.models_called == ["gemini-3.5-flash-lite", "gemini-3.5-flash"]
+    assert len(backoffs) == 1
 
 
 def test_gemini_all_models_fail_raises(backoffs: list[float]) -> None:
     client, models = gemini_client([server_error(503, "UNAVAILABLE")] * 3)
     with pytest.raises(LLMResponseError, match="所有備援模型"):
         parse_structured(client, system="s", content="hi", output_model=FreeChatResponse)
-    assert len(models.models_called) == 3
+    assert len(models.models_called) == 2  # quality 級兩顆候補都試過
 
 
 def test_gemini_auth_error_does_not_retry(backoffs: list[float]) -> None:
     client, models = gemini_client([server_error(401, "UNAUTHENTICATED"), OK])
     with pytest.raises(LLMResponseError, match="401"):
         parse_structured(client, system="s", content="hi", output_model=FreeChatResponse)
-    assert models.models_called == ["gemini-2.5-flash"]
+    assert models.models_called == ["gemini-3.5-flash-lite"]
     assert backoffs == []
 
 

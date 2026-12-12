@@ -8,7 +8,7 @@
 
 任務分級（`tier`）：`quality`（預設，教學互動與診斷）用高品質主力模型；`fast`（意圖分流）用輕量模型。
 
-Gemini 穩定度：單次呼叫逾時 10 秒；遇到暫時性錯誤（429 / 5xx / 逾時 / 連線失敗）或模型不存在（404）時，
+Gemini 穩定度：單次呼叫逾時 25 秒；遇到暫時性錯誤（429 / 5xx / 逾時 / 連線失敗）或模型不存在（404）時，
 不對同一顆模型重試，0.1 秒後立即切換下一顆候補；候補全數暫時失敗且設有 `ANTHROPIC_API_KEY` 時，
 由 Claude 跨廠牌接手；仍失敗才拋出 `LLMResponseError`。
 """
@@ -35,7 +35,8 @@ Tier = Literal["quality", "fast"]
 
 # 任務分級：quality＝所有教學互動、診斷、OCR、出題（預設）；fast＝輕量分類（意圖分流）
 DEFAULT_GEMINI_MODELS_BY_TIER: dict[Tier, tuple[str, ...]] = {
-    "quality": ("gemini-2.5-flash", "gemini-3.5-flash", "gemini-3-flash"),
+    # 不含已對新使用者停用的 gemini-2.5-flash 與 API 回傳 404 的 gemini-3-flash
+    "quality": ("gemini-3.5-flash-lite", "gemini-3.5-flash"),
     "fast": ("gemini-2.5-flash-lite", "gemini-3.5-flash-lite"),
 }
 # 可用環境變數覆寫各級候補順序（逗號分隔）；GEMINI_MODELS 沿用為 quality 級的覆寫
@@ -48,8 +49,9 @@ CLAUDE_MODEL = CLAUDE_MODELS_BY_TIER["quality"]
 MAX_TOKENS = 16000
 FALLBACK_BETA = "server-side-fallback-2026-07-01"
 
-# 503 / 429 不死等：單次呼叫逾時要短，切換下一顆模型前只停 0.1 秒
-GEMINI_TIMEOUT_SECONDS = 10.0
+# 503 / 429 不死等：切換下一顆模型前只停 0.1 秒。
+# 單次逾時 25 秒：10 秒會把 gemini-3.5-flash 生成長篇教學 JSON 的請求切斷（504 DEADLINE_EXCEEDED）
+GEMINI_TIMEOUT_SECONDS = 25.0
 GEMINI_RETRY_DELAY_SECONDS = 0.1
 CLAUDE_FALLBACK_TIMEOUT_SECONDS = 60.0  # 跨廠牌接手時的 Claude 呼叫上限（結構化長輸出需要較長時間）
 
