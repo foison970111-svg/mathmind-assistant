@@ -14,6 +14,7 @@ from typing import Literal, TypeVar
 from pydantic import BaseModel, Field
 
 from src.core.llm_client import create_client, parse_structured
+from src.core.student_persona import personalize_system
 from src.workflows.diagnosis.math_text import INLINE_MATH_SPACING_RULE, latex_to_plain
 from src.workflows.diagnosis.path_analyzer import PathDiagnosis
 
@@ -162,6 +163,7 @@ class SocraticGuard:
         draft_latex: str,
         diagnosis: PathDiagnosis,
         standard_solution: str | None = None,
+        persona_note: str | None = None,
     ) -> GuidanceResponse:
         """結合診斷結果生成防劇透的蘇格拉底啟發式提問。
 
@@ -183,7 +185,7 @@ class SocraticGuard:
         )
         guidance = parse_structured(
             self.client,
-            system=GUIDANCE_SYSTEM_PROMPT,
+            system=personalize_system(GUIDANCE_SYSTEM_PROMPT, persona_note),
             content=content,
             output_model=GuidanceResponse,
         )
@@ -213,6 +215,7 @@ class SocraticGuard:
         student_reply: str,
         final_answer: str | None = None,
         correction_note: str | None = None,
+        persona_note: str | None = None,
     ) -> FollowupResponse:
         """多輪追問：回應學生的想法是否正確，再給下一步引導提問（經 Guardrail 檢查）。
 
@@ -242,13 +245,18 @@ class SocraticGuard:
             if correction_note:
                 content += f"\n<correction_note>\n{correction_note}\n</correction_note>"
             response = parse_structured(
-                self.client, system=FOLLOWUP_SYSTEM_PROMPT, content=content, output_model=FollowupResponse
+                self.client,
+                system=personalize_system(FOLLOWUP_SYSTEM_PROMPT, persona_note),
+                content=content,
+                output_model=FollowupResponse,
             )
         # 學生自己說出的內容視同草稿：其中已出現的最終解答不算劇透
         exempt_text = f"{draft_latex}\n{student_reply}"
         return _guard_fields(response, FOLLOWUP_SAFE_FALLBACKS, final_answer, exempt_text)
 
-    def free_chat(self, chat_history: list[ChatTurn], student_message: str) -> FreeChatOutcome:
+    def free_chat(
+        self, chat_history: list[ChatTurn], student_message: str, persona_note: str | None = None
+    ) -> FreeChatOutcome:
         """無題目時的自由對話（蘇格拉底式引導）。
 
         失敗時回傳 response=None 與原因標記（見 `FreeChatOutcome`），由呼叫端退回預設打招呼文字。
@@ -268,7 +276,10 @@ class SocraticGuard:
         )
         try:
             response = parse_structured(
-                self.client, system=FREE_CHAT_SYSTEM_PROMPT, content=content, output_model=FreeChatResponse
+                self.client,
+                system=personalize_system(FREE_CHAT_SYSTEM_PROMPT, persona_note),
+                content=content,
+                output_model=FreeChatResponse,
             )
         except Exception as exc:  # noqa: BLE001 — 任何 API 失敗都退回預設打招呼（離線保底）
             logger.warning("free_chat LLM 呼叫失敗，退回預設招呼：%r", exc, exc_info=True)

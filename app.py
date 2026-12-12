@@ -20,6 +20,7 @@ from streamlit.delta_generator import DeltaGenerator  # noqa: E402
 from src.core.intent_router import IntentRouter, RouterDecision, WorkflowIntent
 from src.core.llm_client import get_api_key, has_api_key
 from src.core.ocr_engine import OCREngine, OCRResult
+from src.core.student_persona import StudentPersonaEngine, is_meaningful, teaching_strategy
 from src.workflows.concept_rag.workflow import ConceptRAGWorkflow
 from src.workflows.diagnosis.draft_correction import (
     CorrectionInterpreter,
@@ -41,7 +42,13 @@ from src.workflows.report.custom_practice import (
     judge_practice_mistake,
     to_practice_question,
 )
-from src.workflows.report.db_client import MistakeRecord
+from src.workflows.report.db_client import (
+    DEFAULT_USER_ID,
+    TURSO_TOKEN_ENV,
+    TURSO_URL_ENV,
+    MistakeRecord,
+    StudentPersona,
+)
 from src.workflows.report.practice import (
     ERROR_LABELS,
     PracticeQuestion,
@@ -155,6 +162,22 @@ GENERATE_LABEL = "✨ 生成此組合練習題"
 ARCHIVE_PRACTICE_LABEL = "📥 把這題歸檔為錯題"
 OPTIMIZED_BADGE = "✅ 已優化"
 PENDING_BADGE = "⬜ 待優化"
+# 暱稱識別：系統完全依靠暱稱辨識錯題本與人物畫像
+NICKNAME_LABEL = "👤 學習者暱稱"
+NICKNAME_KEY = "nickname_input"
+NICKNAME_STATUS_KEY = "nickname_status"  # (暱稱, 設定當下是否已有紀錄)
+USER_QUERY_PARAM = "user"
+MAX_NICKNAME_LENGTH = 30
+NICKNAME_HINT = (
+    "💡 系統完全依靠『暱稱』辨識你的專屬錯題本與 AI 人物畫像，請務必記住自己的暱稱"
+    "（建議直接將含暱稱的網址加入書籤），下次輸入相同暱稱即可接續學習紀錄。"
+)
+NICKNAME_EXISTS_TEMPLATE = (
+    "⚠️ 系統已有『{nickname}』的學習紀錄！如果是你本人回來複習，系統已自動載入你的歷史錯題與人物畫像；"
+    "若是新使用者，為避免紀錄混在一起，建議改用其他專屬暱稱。"
+)
+NICKNAME_NEW_TEMPLATE = "✨ 已為『{nickname}』建立全新專屬檔案！"
+PERSONA_EMPTY_HINT = "尚未累積足夠資料：歸檔錯題，或在對話中告訴我你的學習習慣（例如「步驟太快了」），畫像就會自動演化。"
 CORRECTION_HELP = (
     "我想採用你的更正，但不確定要改的是哪一段 🤔\n\n"
     "可以用「把 A 改成 B」或「不是 A，是 B」告訴我要改哪一段。"
@@ -264,8 +287,15 @@ def get_combo_generator() -> ComboProblemGenerator:
     return _combo_generator_for(llm_key_fingerprint())
 
 
+def storage_fingerprint() -> str:
+    """Turso 連線設定的指紋（雜湊，不保存權杖本身）：設定變更時重建資料庫連線。"""
+    raw = f"{get_api_key(TURSO_URL_ENV) or ''}|{get_api_key(TURSO_TOKEN_ENV) or ''}"
+    return hashlib.sha256(raw.encode()).hexdigest()[:16]
+
+
 @st.cache_resource
-def _report_workflow_for(db_path: str | None) -> ReportWorkflow:
+def _report_workflow_for(db_path: str | None, storage_fp: str = "") -> ReportWorkflow:
+    # 明確指定 db_path（測試）時一律使用本地 SQLite；否則有 Turso 設定就連雲端，沒有則用本地預設檔
     return ReportWorkflow(db_path=db_path)
 
 
@@ -274,7 +304,115 @@ def get_report_workflow() -> ReportWorkflow:
 
     預設使用 `data/mathmind_mistakes.db`；測試可設定 `st.session_state["report_db_path"]` 隔離資料庫。
     """
-    return _report_workflow_for(st.session_state.get("report_db_path"))
+    return _report_workflow_for(st.session_state.get("report_db_path"), storage_fingerprint())
+
+
+@st.cache_resource
+def _persona_engine_for(key_fingerprint: str, db_path: str | None, storage_fp: str) -> StudentPersonaEngine:
+    return StudentPersonaEngine(_report_workflow_for(db_path, storage_fp).db_client)
+
+
+def get_persona_engine() -> StudentPersonaEngine:
+    """學生人物畫像引擎：與病歷庫共用同一個資料庫；有 API Key 時才啟用對話偏好萃取。"""
+    return _persona_engine_for(
+        llm_key_fingerprint(), st.session_state.get("report_db_path"), storage_fingerprint()
+    )
+
+
+def normalize_nickname(raw: str | None) -> str:
+    """暱稱正規化：去除多餘空白、限制長度；空白時為 guest。"""
+    nickname = " ".join((raw or "").split())[:MAX_NICKNAME_LENGTH]
+    return nickname or DEFAULT_USER_ID
+
+
+def current_user_id() -> str:
+    return st.session_state.get("user_id") or DEFAULT_USER_ID
+
+
+def set_user_query_param(user_id: str) -> None:
+    """同步網址參數 ?user=暱稱，方便學生把專屬網址加入書籤；guest 時移除參數。"""
+    try:
+        if user_id == DEFAULT_USER_ID:
+            st.query_params.pop(USER_QUERY_PARAM, None)
+        else:
+            st.query_params[USER_QUERY_PARAM] = user_id
+    except Exception:  # noqa: BLE001 — 網址參數只是便利功能，失敗不影響使用
+        logger.warning("無法同步網址參數 user", exc_info=True)
+
+
+def sync_nickname() -> None:
+    """暱稱輸入框 on_change：切換學習者並同步網址參數；新暱稱的歸檔防重複紀錄重新計算。"""
+    user_id = normalize_nickname(st.session_state.get(NICKNAME_KEY))
+    if user_id != current_user_id():
+        st.session_state.archived_image_hashes = set()
+        st.session_state.archived_practice_ids = set()
+    st.session_state.user_id = user_id
+    set_user_query_param(user_id)
+
+
+def nickname_existed(user_id: str) -> bool | None:
+    """設定暱稱「當下」資料庫是否已有該暱稱的紀錄（之後自己歸檔不會把提示改成重複警告）。
+
+    查詢失敗時回傳 None（不顯示重複判斷）。
+    """
+    status = st.session_state.get(NICKNAME_STATUS_KEY)
+    if status is not None and status[0] == user_id:
+        return status[1]
+    try:
+        existed = get_report_workflow().db_client.user_exists(user_id)
+    except Exception:  # noqa: BLE001
+        logger.warning("查詢暱稱是否已存在失敗", exc_info=True)
+        return None
+    st.session_state[NICKNAME_STATUS_KEY] = (user_id, existed)
+    return existed
+
+
+def render_nickname() -> None:
+    """側欄頂部：學習者暱稱輸入框、記憶提醒與重複暱稱即時提示。"""
+    user_id = current_user_id()
+    if NICKNAME_KEY not in st.session_state:
+        st.session_state[NICKNAME_KEY] = "" if user_id == DEFAULT_USER_ID else user_id
+    st.text_input(
+        NICKNAME_LABEL,
+        key=NICKNAME_KEY,
+        on_change=sync_nickname,
+        max_chars=MAX_NICKNAME_LENGTH,
+        placeholder="未填寫時以 guest 身分使用",
+    )
+    st.caption(NICKNAME_HINT)
+    if user_id == DEFAULT_USER_ID:
+        return
+    existed = nickname_existed(user_id)
+    if existed:
+        st.warning(NICKNAME_EXISTS_TEMPLATE.format(nickname=user_id))
+    elif existed is not None:
+        st.success(NICKNAME_NEW_TEMPLATE.format(nickname=user_id))
+
+
+def persona_kwargs() -> dict[str, str]:
+    """目前學習者有有效畫像時回傳 {"persona_note": 摘要}，否則為空（各 workflow 照原本提示詞執行）。"""
+    try:
+        note = get_persona_engine().prompt_note(current_user_id())
+    except Exception:  # noqa: BLE001 — 畫像只是加分項，失敗不影響教學流程
+        logger.warning("取得人物畫像失敗，本次不注入", exc_info=True)
+        return {}
+    return {"persona_note": note} if note else {}
+
+
+def refresh_persona_from_mistakes() -> None:
+    """軌道 A：錯題歸檔成功後，依該學習者的錯題統計即時重算畫像（純規則，無 API 呼叫）。"""
+    try:
+        get_persona_engine().refresh_from_mistakes(current_user_id())
+    except Exception:  # noqa: BLE001
+        logger.warning("錯題歸檔後更新人物畫像失敗", exc_info=True)
+
+
+def learn_preferences(user_text: str) -> None:
+    """軌道 B：自由對話或追問中偵測到學習偏好時，以 fast 模型輕量更新畫像（失敗或無 Key 時靜默略過）。"""
+    try:
+        get_persona_engine().learn_preferences(current_user_id(), user_text)
+    except Exception:  # noqa: BLE001
+        logger.warning("對話偏好萃取失敗", exc_info=True)
 
 
 def init_session() -> None:
@@ -307,6 +445,13 @@ def init_session() -> None:
         st.session_state.pending_generation = None  # 待生成的 (錯因, 單元)
     if "archived_practice_ids" not in st.session_state:
         st.session_state.archived_practice_ids = set()  # 已歸檔的自選組合練習題，防重複寫入
+    if "user_id" not in st.session_state:
+        # 網址參數 ?user=暱稱 優先（書籤網址），否則以 guest 身分使用
+        try:
+            from_url = st.query_params.get(USER_QUERY_PARAM)
+        except Exception:  # noqa: BLE001
+            from_url = None
+        st.session_state.user_id = normalize_nickname(from_url)
 
 
 def sync_auto_archive() -> None:
@@ -351,6 +496,7 @@ def ocr_concept_query(ocr_result: OCRResult | None) -> ConceptQuery:
 
 def render_sidebar() -> OCRResult | None:
     with st.sidebar:
+        render_nickname()
         if (session := st.session_state.practice_session) is not None:
             st.info(f"📝 正在作答相似題：{session.current.title}（可上傳草稿圖片一起檢核）")
         st.header("📤 上傳題目 / 草稿")
@@ -449,7 +595,7 @@ def render_records_panel(panel: DeltaGenerator) -> None:
         st.divider()
         st.subheader("📚 我的錯題病歷庫")
         try:
-            count = get_report_workflow().db_client.count_records()
+            count = get_report_workflow().db_client.count_records(user_id=current_user_id())
         except Exception as e:
             st.caption(f"⚠️ 病歷庫讀取失敗：{e}")
             return
@@ -493,7 +639,7 @@ def run_diagnosis(
     """
     try:
         with st.spinner("正在分析你的草稿..."):
-            result = get_diagnosis_workflow().run(**run_kwargs)
+            result = get_diagnosis_workflow().run(**run_kwargs, **persona_kwargs())
     except Exception as e:
         reply = {
             "role": "assistant",
@@ -671,9 +817,13 @@ def archive_practice(debug_prefix: str = "") -> dict[str, object]:
     question = session.current
     try:
         record = archive_failed_practice_problem(
-            question, session.wrong_attempt, get_report_workflow().db_client, st.session_state.archived_practice_ids
+            question,
+            session.wrong_attempt,
+            get_report_workflow().db_client,
+            st.session_state.archived_practice_ids,
+            user_id=current_user_id(),
         )
-        total = get_report_workflow().db_client.count_records()
+        total = get_report_workflow().db_client.count_records(user_id=current_user_id())
     except Exception as e:
         return {
             "role": "assistant",
@@ -687,6 +837,7 @@ def archive_practice(debug_prefix: str = "") -> dict[str, object]:
             "debug": f"{debug_prefix}📊 此練習題已歸檔過，未重複寫入 | 🗄️ 累計 {total} 題",
             "goto_report": True,
         }
+    refresh_persona_from_mistakes()
     return {
         "role": "assistant",
         "content": format_receipt_markdown(record),
@@ -760,7 +911,7 @@ def run_archive(ocr_result: OCRResult | None) -> dict[str, object]:
 
     try:
         if image_hash in st.session_state.archived_image_hashes:
-            total = get_report_workflow().db_client.count_records()
+            total = get_report_workflow().db_client.count_records(user_id=current_user_id())
             return {
                 "role": "assistant",
                 "content": "這題已經在你的數甲病歷庫裡了，不會重複寫入。",
@@ -773,7 +924,7 @@ def run_archive(ocr_result: OCRResult | None) -> dict[str, object]:
             if diagnosis is None:
                 diagnosis = get_diagnosis_workflow().run(ocr_result=ocr_result)
                 remember_image_diagnosis(diagnosis)
-            result = get_report_workflow().archive_diagnosis(diagnosis)
+            result = get_report_workflow().archive_diagnosis(diagnosis, user_id=current_user_id())
     except Exception as e:
         return {
             "role": "assistant",
@@ -782,6 +933,7 @@ def run_archive(ocr_result: OCRResult | None) -> dict[str, object]:
         }
 
     st.session_state.archived_image_hashes.add(image_hash)
+    refresh_persona_from_mistakes()
     return {
         "role": "assistant",
         "content": format_receipt_markdown(result.saved_record),
@@ -804,10 +956,11 @@ def render_report_dashboard() -> None:
     """全寬「📊 數甲錯題病歷庫與弱點分析儀表板」（只查詢，不新增紀錄）。"""
     st.button(BACK_TO_TUTOR_LABEL, key="back_to_tutor", on_click=set_view, args=(VIEW_TUTOR,))
     st.header(DASHBOARD_TITLE)
+    render_persona_card()
 
     try:
         report_workflow = get_report_workflow()
-        records = report_workflow.db_client.list_records(limit=None)
+        records = report_workflow.db_client.list_records(limit=None, user_id=current_user_id())
     except Exception as e:
         st.error(f"目前無法讀取錯題病歷庫，請稍後再試。（{e}）")
         return
@@ -846,6 +999,29 @@ def render_report_dashboard() -> None:
     render_custom_generator()
 
     render_record_history(records)
+
+
+def render_persona_card() -> None:
+    """儀表板最上方：目前學習者的 AI 學習者畫像摘要卡片（學習類型、互動偏好、AI 調整的教學策略）。"""
+    user_id = current_user_id()
+    try:
+        persona: StudentPersona | None = get_persona_engine().get(user_id)
+    except Exception as e:  # noqa: BLE001
+        persona = None
+        logger.warning("讀取人物畫像失敗：%s", e)
+    with st.container(border=True):
+        st.markdown(f"#### 👤 {user_id} 的 AI 學習者畫像")
+        if persona is None or not is_meaningful(persona):
+            st.caption(PERSONA_EMPTY_HINT)
+            return
+        lines = [
+            f"- **學習類型**：{persona.learner_archetype or '資料累積中'}",
+            f"- **弱點單元**：{'、'.join(persona.weak_units) or '尚無'}",
+            f"- **互動風格偏好**：{persona.preferred_guidance_style or '尚未從對話中觀察到'}",
+            f"- **AI 目前調整的教學策略**：{teaching_strategy(persona) or '維持蘇格拉底式提問引導'}",
+        ]
+        st.markdown(normalize_math_display("\n".join(lines)))
+        st.caption(f"畫像已更新 {persona.interaction_count} 次｜最後更新：{persona.updated_at}（UTC）")
 
 
 def render_custom_generator() -> None:
@@ -986,7 +1162,10 @@ def run_concept(query: ConceptQuery) -> dict[str, object]:
     try:
         with st.spinner("正在整理核心觀念與思考路徑..."):
             result = get_concept_workflow().run(
-                query.query_text, final_answer=query.final_answer, draft_latex=query.draft_latex
+                query.query_text,
+                final_answer=query.final_answer,
+                draft_latex=query.draft_latex,
+                **persona_kwargs(),
             )
     except Exception as e:
         return {
@@ -1024,6 +1203,7 @@ def run_followup(user_text: str, problem: ActiveProblem, correction_note: str | 
                 student_reply=user_text,
                 final_answer=problem.final_answer,
                 correction_note=correction_note,
+                **persona_kwargs(),
             )
     except Exception as e:
         return {
@@ -1056,7 +1236,7 @@ def run_free_chat(user_text: str, debug: str) -> dict[str, object]:
         return fallback
     try:
         with st.spinner("正在思考..."):
-            outcome = get_socratic_guard().free_chat(recent_chat_history(), user_text)
+            outcome = get_socratic_guard().free_chat(recent_chat_history(), user_text, **persona_kwargs())
     except Exception as e:  # noqa: BLE001 — 防禦性保底，正常情況 free_chat 不會拋出
         logger.warning("free_chat 發生未預期錯誤", exc_info=True)
         fallback["debug"] = f"{debug} | ⚠️ LLM 暫時無法回覆（原因：unexpected: {type(e).__name__}），改用預設招呼"
@@ -1274,6 +1454,7 @@ def handle_input(user_text: str, ocr_result: OCRResult | None) -> None:
         reply = run_correction(user_text, correction, correction_target, ocr_result)
     elif is_followup:
         reply = run_followup(user_text, problem)
+        learn_preferences(user_text)
     elif decision.intent == WorkflowIntent.DIAGNOSIS:
         # 有上傳圖片時沿用側欄的 OCR 結果；否則以學生的文字描述作為草稿
         concept_query = (
@@ -1291,6 +1472,7 @@ def handle_input(user_text: str, ocr_result: OCRResult | None) -> None:
     elif decision.intent == WorkflowIntent.GENERAL_CHAT:
         # 尚無討論中的題目：有 API Key 時由 LLM 針對輸入引導，否則退回預設招呼
         reply = run_free_chat(user_text, debug)
+        learn_preferences(user_text)
 
     st.session_state.messages.append({"role": "user", "content": user_text})
     st.session_state.messages.append(reply)

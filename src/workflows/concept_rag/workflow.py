@@ -16,6 +16,7 @@ from enum import Enum
 from pydantic import BaseModel, Field
 
 from src.core.llm_client import create_client, parse_structured
+from src.core.student_persona import personalize_system
 from src.workflows.concept_rag.retriever import ConceptItem, ConceptRetriever
 from src.workflows.diagnosis.math_text import INLINE_MATH_SPACING_RULE
 from src.workflows.diagnosis.socratic_guard import leaks_final_answer
@@ -124,6 +125,7 @@ class ConceptRAGWorkflow:
         query_text: str,
         final_answer: str | None = None,
         draft_latex: str | None = None,
+        persona_note: str | None = None,
     ) -> ConceptRAGResult:
         """執行觀念檢索、思考路徑組裝與防劇透 Guardrail 驗證。
 
@@ -135,9 +137,11 @@ class ConceptRAGWorkflow:
         # 不使用 fallback，避免無關題目被配到第一個觀念
         concept = self.retriever.search(query_text, fallback=False)
         if concept is None:
-            return self._run_unmatched(query_text, final_answer, draft_latex)
+            return self._run_unmatched(query_text, final_answer, draft_latex, persona_note)
 
-        thought_path, source, path_passed = self._safe_thought_path(query_text, concept, final_answer, draft_latex)
+        thought_path, source, path_passed = self._safe_thought_path(
+            query_text, concept, final_answer, draft_latex, persona_note
+        )
         related, related_passed = _guard_related(concept.related_concepts, final_answer, draft_latex)
         return _build_result(
             found=True,
@@ -155,9 +159,10 @@ class ConceptRAGWorkflow:
         query_text: str,
         final_answer: str | None,
         draft_latex: str | None,
+        persona_note: str | None = None,
     ) -> ConceptRAGResult:
         """題庫未命中：優先由 LLM 針對該題生成；洩漏答案或不可用時退回通用思考路徑。"""
-        generated = self._generate_concept(query_text)
+        generated = self._generate_concept(query_text, persona_note)
         if generated is not None:
             texts = [
                 generated.concept_title,
@@ -197,12 +202,13 @@ class ConceptRAGWorkflow:
         concept: ConceptItem,
         final_answer: str | None,
         draft_latex: str | None,
+        persona_note: str | None = None,
     ) -> tuple[list[str], ConceptSource, bool]:
         """回傳 (thought_path, 來源, 是否未觸發 Guardrail)。
 
         LLM 微調版若透露最終解答，整條退回知識庫版本；仍洩漏的步驟再以安全文字取代。
         """
-        personalized_path = self._personalize_thought_path(query_text, concept)
+        personalized_path = self._personalize_thought_path(query_text, concept, persona_note)
         if personalized_path is not None:
             if not any(leaks_final_answer(step, final_answer, draft_latex) for step in personalized_path):
                 return personalized_path, ConceptSource.LLM_PERSONALIZED, True
@@ -212,7 +218,9 @@ class ConceptRAGWorkflow:
         thought_path, passed = _guard_steps(concept.thought_path, final_answer, draft_latex)
         return thought_path, ConceptSource.KNOWLEDGE_BASE, passed
 
-    def _personalize_thought_path(self, query_text: str, concept: ConceptItem) -> list[str] | None:
+    def _personalize_thought_path(
+        self, query_text: str, concept: ConceptItem, persona_note: str | None = None
+    ) -> list[str] | None:
         """請 LLM 依題目變數微調思考路徑；Mock、無 API Key、失敗或格式不符時回傳 None。"""
         if self.client is None:
             return None
@@ -221,13 +229,16 @@ class ConceptRAGWorkflow:
         content = f"<question>\n{query_text}\n</question>\n<thought_path>\n{steps}\n</thought_path>"
         try:
             result = parse_structured(
-                self.client, system=PERSONALIZE_SYSTEM_PROMPT, content=content, output_model=PersonalizedThoughtPath
+                self.client,
+                system=personalize_system(PERSONALIZE_SYSTEM_PROMPT, persona_note),
+                content=content,
+                output_model=PersonalizedThoughtPath,
             )
         except Exception:
             return None  # 降級回知識庫原始路徑
         return _valid_steps(result.thought_path)
 
-    def _generate_concept(self, query_text: str) -> GeneratedConcept | None:
+    def _generate_concept(self, query_text: str, persona_note: str | None = None) -> GeneratedConcept | None:
         """請 LLM 針對題庫未收錄的題目生成觀念聯想；Mock、無 API Key、失敗或格式不符時回傳 None。"""
         if self.client is None:
             return None
@@ -235,7 +246,7 @@ class ConceptRAGWorkflow:
         try:
             result = parse_structured(
                 self.client,
-                system=GENERATE_SYSTEM_PROMPT,
+                system=personalize_system(GENERATE_SYSTEM_PROMPT, persona_note),
                 content=f"<question>\n{query_text}\n</question>",
                 output_model=GeneratedConcept,
             )

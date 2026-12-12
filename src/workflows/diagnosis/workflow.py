@@ -54,6 +54,7 @@ class DiagnosisWorkflow:
         draft_text: str = "",
         ocr_result: OCRResult | None = None,
         final_answer: str | None = None,
+        persona_note: str | None = None,
     ) -> DiagnosisPipelineResult:
         """執行完整草稿診斷 Workflow。
 
@@ -64,6 +65,7 @@ class DiagnosisWorkflow:
 
         Args:
             final_answer: 題目的最終解答（如來自題庫），供 Guardrail 攔截洩漏；未知時為 None。
+            persona_note: 學生人物畫像摘要；注入引導生成的系統提示詞（防劇透仍優先）。
         """
         if ocr_result is None and image_bytes:
             ocr_result = self.ocr_engine.recognize(image_bytes)
@@ -96,6 +98,7 @@ class DiagnosisWorkflow:
             # 只傳題目最終解答；verification.standard_solution 是學生草稿的化簡結果，
             # 拿來比對會把家教複述草稿誤判為劇透
             standard_solution=final_answer,
+            persona_note=persona_note,
         )
 
         return DiagnosisPipelineResult(

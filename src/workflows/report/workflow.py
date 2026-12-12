@@ -17,7 +17,7 @@ from src.workflows.diagnosis.workflow import (
     DiagnosisPipelineResult,
 )
 from src.workflows.report.analytics import MistakeAnalytics, WeaknessSummary
-from src.workflows.report.db_client import MistakeDBClient, MistakeRecord
+from src.workflows.report.db_client import DEFAULT_USER_ID, MistakeDBClient, MistakeRecord
 
 # 由診斷 Workflow 的標籤推導，確保兩邊的中文標籤永遠一致（英文 Enum 值 → 中文標籤）
 ERROR_TYPE_LABELS: dict[str, str] = {e.value: label for e, label in DIAGNOSIS_ERROR_LABELS.items()}
@@ -92,6 +92,7 @@ class ReportWorkflow:
         strategy_used: ThinkingEntry | str,
         draft_latex: str = "",
         concept_category: str | None = None,
+        user_id: str = DEFAULT_USER_ID,
     ) -> ReportResult:
         """將錯題寫入病歷庫，並產出最新累計弱點分析報告。
 
@@ -109,13 +110,15 @@ class ReportWorkflow:
             error_type=self.normalize_error_type(error_type),
             strategy_used=self.normalize_strategy(strategy_used),
             concept_category=resolved_category,
+            user_id=user_id,
         )
-        return self._build_report(saved_record=self.db_client.add_record(record))
+        return self._build_report(saved_record=self.db_client.add_record(record), user_id=user_id)
 
     def archive_diagnosis(
         self,
         diagnosis_result: DiagnosisPipelineResult,
         concept_category: str | None = None,
+        user_id: str = DEFAULT_USER_ID,
     ) -> ReportResult:
         """將一次 DiagnosisWorkflow 的結果歸檔。
 
@@ -129,14 +132,16 @@ class ReportWorkflow:
             error_type=diagnosis_result.diagnosis.error_type,
             strategy_used=diagnosis_result.diagnosis.thinking_entry,
             concept_category=concept_category,
+            user_id=user_id,
         )
 
-    def generate_report(self) -> ReportResult:
-        """僅查詢既有錯題病歷庫並產生最新弱點報告（不新增紀錄）。"""
-        return self._build_report(saved_record=None)
+    def generate_report(self, user_id: str = DEFAULT_USER_ID) -> ReportResult:
+        """僅查詢該學習者的錯題病歷並產生最新弱點報告（不新增紀錄）。"""
+        return self._build_report(saved_record=None, user_id=user_id)
 
-    def _build_report(self, saved_record: MistakeRecord | None) -> ReportResult:
-        all_records = self.db_client.list_records(limit=None)  # 統計須涵蓋全部紀錄，與「累計」一致
+    def _build_report(self, saved_record: MistakeRecord | None, user_id: str = DEFAULT_USER_ID) -> ReportResult:
+        # 統計須涵蓋該學習者的全部紀錄，與「累計」一致；不同暱稱的紀錄互不混入
+        all_records = self.db_client.list_records(limit=None, user_id=user_id)
         summary = self.analytics.summarize(all_records)
         recent = all_records[:RECENT_RECORDS]
         return ReportResult(

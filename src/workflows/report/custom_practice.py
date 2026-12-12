@@ -21,7 +21,7 @@ from src.core.llm_client import create_client, parse_structured
 from src.workflows.diagnosis.math_text import INLINE_MATH_SPACING_RULE
 from src.workflows.diagnosis.socratic_guard import leaks_final_answer
 from src.workflows.report.analytics import STRATEGY_TIPS
-from src.workflows.report.db_client import MistakeDBClient, MistakeRecord
+from src.workflows.report.db_client import DEFAULT_USER_ID, MistakeDBClient, MistakeRecord
 from src.workflows.report.practice import (
     ERROR_LABELS,
     TRAP_BY_COMBO,
@@ -275,6 +275,7 @@ def archive_failed_practice_problem(
     wrong_attempt: str,
     db_client: MistakeDBClient,
     archived_ids: set[str],
+    user_id: str = DEFAULT_USER_ID,
 ) -> MistakeRecord | None:
     """將答錯的自選組合練習題（連同學生的錯誤作答）寫入錯題病歷庫；同一題只歸檔一次。
 
@@ -294,6 +295,7 @@ def archive_failed_practice_problem(
         error_type=question.target_error,
         strategy_used=question.strategy_label or DEFAULT_STRATEGY_BY_ERROR[question.target_error],
         concept_category=question.target_category,
+        user_id=user_id,
     )
     saved = db_client.add_record(record)
     archived_ids.add(question.problem_id)

@@ -3,7 +3,7 @@ from typing import Any
 import dotenv
 import pytest
 
-from src.core import intent_router
+from src.core import intent_router, student_persona
 
 
 @pytest.fixture(autouse=True)
@@ -15,6 +15,9 @@ def no_api_key(monkeypatch: pytest.MonkeyPatch) -> None:
     """
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    # Turso 雲端資料庫設定也一併清除：測試絕不連線真實雲端資料庫
+    monkeypatch.delenv("TURSO_DATABASE_URL", raising=False)
+    monkeypatch.delenv("TURSO_AUTH_TOKEN", raising=False)
     monkeypatch.setattr(dotenv, "load_dotenv", lambda *args, **kwargs: False)
 
 
@@ -29,3 +32,5 @@ def offline_intent_router(monkeypatch: pytest.MonkeyPatch) -> None:
         raise RuntimeError("測試環境停用意圖分流的 LLM 呼叫")
 
     monkeypatch.setattr(intent_router, "parse_structured", no_network)
+    # 對話偏好萃取（人物畫像軌道 B）同理：預設失敗而靜默略過，需要時由測試自行 monkeypatch
+    monkeypatch.setattr(student_persona, "parse_structured", no_network)
