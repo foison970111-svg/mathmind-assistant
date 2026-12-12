@@ -88,12 +88,12 @@ def waits(monkeypatch: pytest.MonkeyPatch) -> list[float]:
 
 
 def test_quality_tier_uses_flagship_models_first() -> None:
-    assert gemini_models() == ["gemini-3.5-flash-lite", "gemini-3.5-flash"]
+    assert gemini_models() == ["gemini-3.5-flash", "gemini-3.5-flash-lite"]
     assert gemini_models("quality") == gemini_models()  # 預設即 quality
 
 
 def test_fast_tier_uses_lite_models() -> None:
-    assert gemini_models("fast") == ["gemini-2.5-flash-lite", "gemini-3.5-flash-lite"]
+    assert gemini_models("fast") == ["gemini-3.5-flash-lite"]  # 不含已棄用的 2.5-flash-lite
 
 
 def test_tier_model_lists_are_overridable(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -103,7 +103,7 @@ def test_tier_model_lists_are_overridable(monkeypatch: pytest.MonkeyPatch) -> No
     assert gemini_models("quality") == ["pro-a"]
 
 
-@pytest.mark.parametrize(("tier", "first_model"), [("quality", "gemini-3.5-flash-lite"), ("fast", "gemini-2.5-flash-lite")])
+@pytest.mark.parametrize(("tier", "first_model"), [("quality", "gemini-3.5-flash"), ("fast", "gemini-3.5-flash-lite")])
 def test_parse_structured_picks_first_model_by_tier(tier: str, first_model: str) -> None:
     client, fake = gemini([OK])
     result = parse_structured(client, system="s", content="c", output_model=Answer, tier=tier)  # type: ignore[arg-type]
@@ -115,7 +115,7 @@ def test_parse_structured_picks_first_model_by_tier(tier: str, first_model: str)
 def test_parse_structured_defaults_to_quality_tier() -> None:
     client, fake = gemini([OK])
     parse_structured(client, system="s", content="c", output_model=Answer)
-    assert fake.models_called == ["gemini-3.5-flash-lite"]
+    assert fake.models_called == ["gemini-3.5-flash"]
 
 
 def test_gemini_request_has_short_timeout() -> None:
@@ -144,15 +144,18 @@ def test_busy_model_switches_to_next_immediately(waits: list[float], code: int) 
     result = parse_structured(client, system="s", content="c", output_model=Answer)
 
     assert result == Answer(text="ok")
-    assert fake.models_called == ["gemini-3.5-flash-lite", "gemini-3.5-flash"]  # 不對同一顆模型重試
+    assert fake.models_called == ["gemini-3.5-flash", "gemini-3.5-flash-lite"]  # 不對同一顆模型重試
     assert waits == [GEMINI_RETRY_DELAY_SECONDS]
     assert GEMINI_RETRY_DELAY_SECONDS <= 0.1
 
 
-def test_fast_tier_busy_switches_to_next_lite_model(waits: list[float]) -> None:
+def test_fast_tier_single_lite_model_busy_goes_straight_to_fallback(waits: list[float]) -> None:
+    """fast 級只有一顆 lite：503 後不再嘗試其他 Gemini 模型，也不等待，直接交給下一層備援。"""
     client, fake = gemini([busy(503), OK])
-    parse_structured(client, system="s", content="c", output_model=Answer, tier="fast")
-    assert fake.models_called == ["gemini-2.5-flash-lite", "gemini-3.5-flash-lite"]
+    with pytest.raises(LLMResponseError, match="所有備援模型"):
+        parse_structured(client, system="s", content="c", output_model=Answer, tier="fast")
+    assert fake.models_called == ["gemini-3.5-flash-lite"]
+    assert waits == []
 
 
 def test_switching_does_not_sleep_long() -> None:
@@ -173,7 +176,7 @@ def test_all_gemini_busy_falls_back_to_claude(waits: list[float], monkeypatch: p
 
     result = parse_structured(client, system="sys", content="hi", output_model=Answer)
 
-    assert fake.models_called == ["gemini-3.5-flash-lite", "gemini-3.5-flash"]  # Gemini 候補全數試過
+    assert fake.models_called == ["gemini-3.5-flash", "gemini-3.5-flash-lite"]  # Gemini 候補全數試過
     assert result.text == "由 Claude 接手：\\frac{1}{2}"  # Claude 輸出同樣經過 LaTeX 修復
     call = claude.calls[0]
     assert call["model"] == "claude-sonnet-5-5"
@@ -221,7 +224,7 @@ def test_auth_error_does_not_fall_back_to_claude(waits: list[float], monkeypatch
 
     with pytest.raises(LLMResponseError, match="401"):
         parse_structured(client, system="s", content="c", output_model=Answer)
-    assert fake.models_called == ["gemini-3.5-flash-lite"]
+    assert fake.models_called == ["gemini-3.5-flash"]
     assert claude.calls == []
 
 

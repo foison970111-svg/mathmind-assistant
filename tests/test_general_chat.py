@@ -248,7 +248,7 @@ def test_gemini_503_switches_to_fallback_model(backoffs: list[float]) -> None:
     result = parse_structured(client, system="s", content="hi", output_model=FreeChatResponse)
 
     assert result == OK
-    assert models.models_called == ["gemini-3.5-flash-lite", "gemini-3.5-flash"]  # quality 級候補順序
+    assert models.models_called == ["gemini-3.5-flash", "gemini-3.5-flash-lite"]  # quality 級候補順序
     assert len(backoffs) == 1 and backoffs[0] > 0  # 切換前有短暫等待
 
 
@@ -262,7 +262,7 @@ def test_gemini_transient_errors_fall_through_models(backoffs: list[float], erro
     result = parse_structured(client, system="s", content="hi", output_model=FreeChatResponse)
 
     assert result == OK  # dict 也會被驗證成 Pydantic 模型
-    assert models.models_called == ["gemini-3.5-flash-lite", "gemini-3.5-flash"]
+    assert models.models_called == ["gemini-3.5-flash", "gemini-3.5-flash-lite"]
     assert len(backoffs) == 1
 
 
@@ -277,7 +277,7 @@ def test_gemini_auth_error_does_not_retry(backoffs: list[float]) -> None:
     client, models = gemini_client([server_error(401, "UNAUTHENTICATED"), OK])
     with pytest.raises(LLMResponseError, match="401"):
         parse_structured(client, system="s", content="hi", output_model=FreeChatResponse)
-    assert models.models_called == ["gemini-3.5-flash-lite"]
+    assert models.models_called == ["gemini-3.5-flash"]
     assert backoffs == []
 
 

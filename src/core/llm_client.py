@@ -35,9 +35,11 @@ Tier = Literal["quality", "fast"]
 
 # 任務分級：quality＝所有教學互動、診斷、OCR、出題（預設）；fast＝輕量分類（意圖分流）
 DEFAULT_GEMINI_MODELS_BY_TIER: dict[Tier, tuple[str, ...]] = {
-    # 不含已對新使用者停用的 gemini-2.5-flash 與 API 回傳 404 的 gemini-3-flash
-    "quality": ("gemini-3.5-flash-lite", "gemini-3.5-flash"),
-    "fast": ("gemini-2.5-flash-lite", "gemini-3.5-flash-lite"),
+    # 不含已對新使用者停用的 gemini-2.5-flash / gemini-2.5-flash-lite 與 API 回傳 404 的 gemini-3-flash
+    # quality：主力模型優先確保教學品質，lite 作為尖峰備援（25 秒逾時保護下不會因長輸出被切斷）
+    "quality": ("gemini-3.5-flash", "gemini-3.5-flash-lite"),
+    # fast：意圖分類只用 lite；失敗時由 Claude Haiku（若有金鑰）或關鍵字備援接手
+    "fast": ("gemini-3.5-flash-lite",),
 }
 # 可用環境變數覆寫各級候補順序（逗號分隔）；GEMINI_MODELS 沿用為 quality 級的覆寫
 GEMINI_MODELS_ENV: dict[Tier, str] = {"quality": "GEMINI_MODELS", "fast": "GEMINI_FAST_MODELS"}
