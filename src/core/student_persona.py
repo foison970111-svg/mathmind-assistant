@@ -13,6 +13,7 @@ from __future__ import annotations
 import logging
 import re
 from collections.abc import Sequence
+from typing import Literal
 
 from pydantic import BaseModel, Field
 
@@ -96,6 +97,16 @@ class PreferenceExtraction(BaseModel):
     is_preference: bool = Field(description="學生是否明確表達了學習習慣或引導偏好")
     preferred_guidance_style: str = Field(default="", description="學生偏好的引導方式（一句話）")
     tutor_instruction: str = Field(default="", description="給家教的簡短調整指令（一句話）")
+
+
+class PersonaUpdateOutcome(BaseModel):
+    """軌道 B 一次偏好更新的結果。"""
+
+    status: Literal["updated", "skipped", "not_triggered"] = Field(
+        description="updated：已寫入；skipped：有觸發但未寫入；not_triggered：沒有訊號也不是定期觀察輪"
+    )
+    reason: str = Field(default="", description="略過原因或觸發方式，如 api_error: 503、not_preference、signal")
+    persona: StudentPersona | None = Field(default=None, description="更新後的畫像（僅 updated 時有值）")
 
 
 def classify_archetype(summary: WeaknessSummary) -> str:
@@ -248,15 +259,29 @@ class StudentPersonaEngine:
         turn_count: int = 0,
         recent_messages: Sequence[str] = (),
     ) -> StudentPersona | None:
-        """軌道 B：更新引導偏好與家教指令；未更新（含無 Key、任何失敗）時回傳 None。
+        """軌道 B 的簡易介面：有實際更新時回傳最新畫像，其餘（略過、未觸發、失敗）回傳 None。"""
+        outcome = self.update_preferences(user_id, message, turn_count=turn_count, recent_messages=recent_messages)
+        return outcome.persona if outcome.status == "updated" else None
+
+    def update_preferences(
+        self,
+        user_id: str,
+        message: str,
+        *,
+        turn_count: int = 0,
+        recent_messages: Sequence[str] = (),
+    ) -> PersonaUpdateOutcome:
+        """軌道 B：更新引導偏好與家教指令，回傳結果與原因（不拋出例外）。
 
         觸發條件（皆需有 LLM client）：
-        - 本句命中偏好訊號詞：立即以 fast 模型分析。
+        - 本句命中偏好訊號詞：立即分析。
         - 定期背景觀察：已建檔學習者的對話輪數 `turn_count` 達 3 的倍數時，
           以最近幾句學生發言 `recent_messages` 主動歸納或微調偏好。
+
+        先用 fast 模型；fast 層失敗（如尖峰 503）時改用 quality 層重試一次，避免單一模型忙碌就整輪略過。
         """
-        if self.client is None or not message.strip():
-            return None
+        if not message.strip():
+            return PersonaUpdateOutcome(status="not_triggered", reason="empty_message")
         signal = has_preference_signal(message)
         periodic = (
             not signal
@@ -265,51 +290,100 @@ class StudentPersonaEngine:
             and self.is_profiled(user_id)
         )
         if not signal and not periodic:
-            return None
+            return PersonaUpdateOutcome(status="not_triggered", reason="no_signal")
+        if self.client is None:
+            return PersonaUpdateOutcome(status="skipped", reason="no_key")
+
         try:
             existing = self.get(user_id) or StudentPersona(user_id=user_id)
-            recent = [m.strip() for m in recent_messages if m.strip()][-OBSERVATION_WINDOW:] or [message.strip()]
-            recent_block = "\n".join(f"- {sanitize_text(m, 200)}" for m in recent)
-            content = (
-                f"<mode>{'signal' if signal else 'periodic'}</mode>\n"
-                f"<known_preference>\n{existing.preferred_guidance_style or '（無）'}\n</known_preference>\n"
-                f"<known_instruction>\n{existing.tutor_instruction or '（無）'}\n</known_instruction>\n"
-                f"<recent_student_messages>\n{recent_block}\n</recent_student_messages>\n"
-                f"<student_message>\n{message}\n</student_message>"
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("讀取人物畫像失敗，略過本次偏好更新", exc_info=True)
+            return PersonaUpdateOutcome(status="skipped", reason=f"db_error: {error_tag(exc)}")
+
+        recent = [m.strip() for m in recent_messages if m.strip()][-OBSERVATION_WINDOW:] or [message.strip()]
+        recent_block = "\n".join(f"- {sanitize_text(m, 200)}" for m in recent)
+        content = (
+            f"<mode>{'signal' if signal else 'periodic'}</mode>\n"
+            f"<known_preference>\n{existing.preferred_guidance_style or '（無）'}\n</known_preference>\n"
+            f"<known_instruction>\n{existing.tutor_instruction or '（無）'}\n</known_instruction>\n"
+            f"<recent_student_messages>\n{recent_block}\n</recent_student_messages>\n"
+            f"<student_message>\n{message}\n</student_message>"
+        )
+        try:
+            extraction = self._extract(content)
+        except Exception as exc:  # noqa: BLE001 — 偏好萃取失敗不影響對話，但回報原因
+            logger.warning("對話偏好萃取失敗，略過本次更新：%r", exc)
+            return PersonaUpdateOutcome(status="skipped", reason=f"api_error: {error_tag(exc)}")
+
+        style = sanitize_text(extraction.preferred_guidance_style, MAX_PREFERENCE_CHARS)
+        raw_instruction = sanitize_text(extraction.tutor_instruction, MAX_INSTRUCTION_CHARS)
+        instruction = sanitize_instruction(raw_instruction)
+        # 命中訊號詞時，模型給出了具體偏好內容就採用（不因 is_preference 判斷保守而整輪丟棄）；
+        # 定期觀察則須模型明確判定有偏好，避免從一般解題對話硬湊出偏好。
+        if not extraction.is_preference and (periodic or not (style or instruction)):
+            return PersonaUpdateOutcome(status="skipped", reason="not_preference")
+        if not style and not instruction:
+            reason = "filtered: 指令要求透露答案" if raw_instruction else "empty_fields"
+            return PersonaUpdateOutcome(status="skipped", reason=reason)
+
+        updated = existing.model_copy(
+            update={
+                "preferred_guidance_style": style or existing.preferred_guidance_style,
+                "tutor_instruction": instruction or existing.tutor_instruction,
+                "interaction_count": existing.interaction_count + 1,
+            }
+        )
+        try:
+            saved = self.db_client.upsert_persona(updated)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("寫入人物畫像失敗", exc_info=True)
+            return PersonaUpdateOutcome(status="skipped", reason=f"db_error: {error_tag(exc)}")
+        return PersonaUpdateOutcome(status="updated", reason="signal" if signal else "periodic", persona=saved)
+
+    def _extract(self, content: str) -> PreferenceExtraction:
+        """fast 層萃取；失敗時以 quality 層重試一次（兩層都失敗才拋出最後的例外）。"""
+        try:
+            return parse_structured(
+                self.client, system=PREFERENCE_SYSTEM_PROMPT, content=content, output_model=PreferenceExtraction, tier="fast"
             )
-            extraction = parse_structured(
-                self.client,
-                system=PREFERENCE_SYSTEM_PROMPT,
-                content=content,
-                output_model=PreferenceExtraction,
-                tier="fast",
-            )
-            if not extraction.is_preference:
-                return None
-            style = sanitize_text(extraction.preferred_guidance_style, MAX_PREFERENCE_CHARS)
-            instruction = sanitize_instruction(extraction.tutor_instruction)
-            if not style and not instruction:
-                return None
-            updated = existing.model_copy(
-                update={
-                    "preferred_guidance_style": style or existing.preferred_guidance_style,
-                    "tutor_instruction": instruction or existing.tutor_instruction,
-                    "interaction_count": existing.interaction_count + 1,
-                }
-            )
-            return self.db_client.upsert_persona(updated)
-        except Exception:  # noqa: BLE001 — 偏好萃取失敗時靜默略過，不影響對話
-            logger.warning("對話偏好萃取失敗，略過本次更新", exc_info=True)
-            return None
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("偏好萃取 fast 層失敗，改用 quality 層重試：%r", exc)
+        return parse_structured(
+            self.client, system=PREFERENCE_SYSTEM_PROMPT, content=content, output_model=PreferenceExtraction, tier="quality"
+        )
+
+
+def error_tag(exc: BaseException) -> str:
+    """把例外濃縮成簡短標記：有 HTTP 狀態碼時取最內層狀態碼（如 503），否則為例外類型與訊息開頭。"""
+    current: BaseException | None = exc
+    while current is not None:
+        code = getattr(current, "code", None) or getattr(current, "status_code", None)
+        if isinstance(code, int):
+            return str(code)
+        current = current.__cause__
+    detail = " ".join(str(exc).split())[:60]
+    return f"{type(exc).__name__}: {detail}" if detail else type(exc).__name__
+
+
+def format_update_status(outcome: PersonaUpdateOutcome) -> str | None:
+    """對話底部狀態列的精簡提示；未觸發分析或無 API Key 時回傳 None（不顯示）。"""
+    if outcome.status == "updated":
+        return "👤 畫像已更新"
+    if outcome.status == "not_triggered" or outcome.reason == "no_key":
+        return None
+    return f"👤 畫像略過（{outcome.reason}）"
 
 
 __all__ = [
     "DEFAULT_USER_ID",
+    "PersonaUpdateOutcome",
     "PreferenceExtraction",
     "StudentPersona",
     "StudentPersonaEngine",
     "classify_archetype",
+    "error_tag",
     "format_persona_prompt",
+    "format_update_status",
     "has_preference_signal",
     "personalize_system",
     "sanitize_instruction",

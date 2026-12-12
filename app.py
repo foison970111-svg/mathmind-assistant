@@ -20,7 +20,14 @@ from streamlit.delta_generator import DeltaGenerator  # noqa: E402
 from src.core.intent_router import IntentRouter, RouterDecision, WorkflowIntent
 from src.core.llm_client import get_api_key, has_api_key
 from src.core.ocr_engine import OCREngine, OCRResult
-from src.core.student_persona import OBSERVATION_WINDOW, StudentPersonaEngine, is_meaningful, teaching_strategy
+from src.core.student_persona import (
+    OBSERVATION_WINDOW,
+    StudentPersonaEngine,
+    error_tag,
+    format_update_status,
+    is_meaningful,
+    teaching_strategy,
+)
 from src.workflows.concept_rag.workflow import ConceptRAGWorkflow
 from src.workflows.diagnosis.draft_correction import (
     CorrectionInterpreter,
@@ -427,24 +434,27 @@ def recent_student_messages(user_text: str, window: int = OBSERVATION_WINDOW) ->
     return [*previous, user_text][-window:]
 
 
-def learn_preferences(user_text: str) -> None:
-    """軌道 B：對話中更新引導偏好（失敗或無 Key 時靜默略過）。
+def learn_preferences(user_text: str) -> str | None:
+    """軌道 B：對話中更新引導偏好，回傳狀態列提示（本輪沒有觸發分析時為 None）。
 
     命中偏好訊號詞時立即分析；另外每位學習者的對話輪數達 3 的倍數時做一次定期背景觀察。
     輪數以本次工作階段、依暱稱分別累計（切換暱稱不會混算）。
+    失敗不影響主回覆，但會以「👤 畫像略過（原因）」顯示在狀態列，方便即時排查。
     """
     user_id = current_user_id()
     turns: dict[str, int] = st.session_state.setdefault(PERSONA_TURNS_KEY, {})
     turns[user_id] = turns.get(user_id, 0) + 1
     try:
-        get_persona_engine().learn_preferences(
+        outcome = get_persona_engine().update_preferences(
             user_id,
             user_text,
             turn_count=turns[user_id],
             recent_messages=recent_student_messages(user_text),
         )
-    except Exception:  # noqa: BLE001
-        logger.warning("對話偏好萃取失敗", exc_info=True)
+    except Exception as exc:  # noqa: BLE001 — 防禦性保底，update_preferences 正常不會拋出
+        logger.warning("對話偏好萃取發生未預期錯誤", exc_info=True)
+        return f"👤 畫像略過（unexpected: {error_tag(exc)}）"
+    return format_update_status(outcome)
 
 
 def init_session() -> None:
@@ -1488,7 +1498,6 @@ def handle_input(user_text: str, ocr_result: OCRResult | None) -> None:
         reply = run_correction(user_text, correction, correction_target, ocr_result)
     elif is_followup:
         reply = run_followup(user_text, problem)
-        learn_preferences(user_text)
     elif decision.intent == WorkflowIntent.DIAGNOSIS:
         # 有上傳圖片時沿用側欄的 OCR 結果；否則以學生的文字描述作為草稿
         concept_query = (
@@ -1506,7 +1515,12 @@ def handle_input(user_text: str, ocr_result: OCRResult | None) -> None:
     elif decision.intent == WorkflowIntent.GENERAL_CHAT:
         # 尚無討論中的題目：有 API Key 時由 LLM 針對輸入引導，否則退回預設招呼
         reply = run_free_chat(user_text, debug)
-        learn_preferences(user_text)
+
+    if decision.intent != WorkflowIntent.REPORT:
+        # 軌道 B：每一輪學生發言都檢查偏好（不論分流到追問、觀念、診斷或一般對話），
+        # 例如「講一下公式怎麼來的」會被分到觀念聯想，但同樣帶有引導偏好；結果附在狀態列方便排查
+        if status := learn_preferences(user_text):
+            reply["debug"] = f"{reply['debug']}｜{status}" if reply.get("debug") else status
 
     st.session_state.messages.append({"role": "user", "content": user_text})
     st.session_state.messages.append(reply)

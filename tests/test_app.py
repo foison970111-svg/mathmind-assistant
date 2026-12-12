@@ -1518,7 +1518,10 @@ def test_concept_question_with_api_key_uses_llm_generation(
     assert space_inline_math(generated.explanation) in md
     assert "由 AI 依題目整理" in md
     assert not any(step in md for step in GENERIC_THOUGHT_PATH)
-    assert at.main.caption[-1].value == "🧠 觀念聯想導引 | 🛡️ Guardrail：✅ 通過"
+    # 提問含偏好訊號詞且有（假）金鑰：軌道 B 也會分析，狀態附在原本的狀態列之後
+    caption = at.main.caption[-1].value
+    assert caption.startswith("🧠 觀念聯想導引 | 🛡️ Guardrail：✅ 通過")
+    assert caption.endswith("）") and "｜👤 畫像略過（" in caption  # conftest 停用了畫像的 LLM 呼叫
 
 
 def test_followup_after_concept_query(followup_calls: list[dict[str, Any]]) -> None:

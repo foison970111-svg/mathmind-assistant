@@ -22,11 +22,14 @@ from app import NICKNAME_HINT, NICKNAME_KEY, STYLE_TIPS_LABEL, StudentAction
 from src.core import student_persona
 from src.core.student_persona import (
     PERSONA_GUARDRAIL_NOTE,
+    PersonaUpdateOutcome,
     PERSONA_PROMPT_HEADER,
     PreferenceExtraction,
     StudentPersonaEngine,
     classify_archetype,
+    error_tag,
     format_persona_prompt,
+    format_update_status,
     has_preference_signal,
     personalize_system,
     sanitize_instruction,
@@ -379,8 +382,12 @@ class FakeExtractor:
             tutor_instruction="每一步先問學生依據，再推進下一步",
         )
 
+        self.fast_error: Exception | None = None  # 只讓 fast 層失敗（模擬尖峰 503）
+
     def __call__(self, client: Any, **kwargs: Any) -> PreferenceExtraction:
         self.calls.append(kwargs)
+        if kwargs.get("tier") == "fast" and self.fast_error is not None:
+            raise self.fast_error
         if isinstance(self.result, Exception):
             raise self.result
         return self.result
@@ -767,9 +774,11 @@ def test_followup_receives_persona_and_learns_preferences(tmp_path: Path, monkey
 
     monkeypatch.setattr(SocraticGuard, "reply_followup", spy_followup)
     monkeypatch.setattr(DiagnosisWorkflow, "run", spy_run)
-    monkeypatch.setattr(
-        StudentPersonaEngine, "learn_preferences", lambda self, user_id, text, **kw: learned.append((user_id, text))
-    )
+    def spy_update(self: StudentPersonaEngine, user_id: str, text: str, **kw: Any) -> PersonaUpdateOutcome:
+        learned.append((user_id, text))
+        return PersonaUpdateOutcome(status="not_triggered", reason="no_signal")
+
+    monkeypatch.setattr(StudentPersonaEngine, "update_preferences", spy_update)
     at = start_app(db_path)
     at.sidebar.button(key="test_case_0").click().run()
     at.chat_input[0].set_value("步驟太快了，這個公式怎麼來的？").run()
@@ -810,10 +819,11 @@ def test_persona_card_has_style_tips_expander(tmp_path: Path, seed_persona: bool
 def test_app_counts_dialogue_turns_for_periodic_observation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     calls: list[dict[str, Any]] = []
 
-    def spy(self: StudentPersonaEngine, user_id: str, message: str, **kwargs: Any) -> None:
+    def spy(self: StudentPersonaEngine, user_id: str, message: str, **kwargs: Any) -> PersonaUpdateOutcome:
         calls.append({"user_id": user_id, "message": message, **kwargs})
+        return PersonaUpdateOutcome(status="not_triggered", reason="no_signal")
 
-    monkeypatch.setattr(StudentPersonaEngine, "learn_preferences", spy)
+    monkeypatch.setattr(StudentPersonaEngine, "update_preferences", spy)
     at = start_app(tmp_path / "m.db", user="alice")
     for text in ("你好", "嗨嗨", "哈囉"):
         at.chat_input[0].set_value(text).run()
@@ -834,3 +844,173 @@ def test_app_with_turso_env_but_test_db_path_never_calls_http(tmp_path: Path, mo
 
     assert not at.exception
     assert (tmp_path / "m.db").exists()
+
+
+# ---------- 軌道 B：確實寫入資料庫、備援與略過原因 ----------
+
+
+class BusyError(Exception):
+    """模擬帶 HTTP 狀態碼的 API 例外（如 Gemini 尖峰 503）。"""
+
+    def __init__(self, code: int = 503) -> None:
+        super().__init__(f"{code} UNAVAILABLE")
+        self.code = code
+
+
+def test_track_b_update_persists_and_increments(db: MistakeDBClient, extractor: FakeExtractor) -> None:
+    engine = engine_for(db, client=object())
+    message = "你教得有點慢，可以不用每題都這樣慢慢引導"
+
+    first = engine.update_preferences("alice", message, turn_count=1)
+    stored = db.get_persona("alice")
+    assert first.status == "updated" and first.reason == "signal"
+    assert stored is not None
+    assert stored.preferred_guidance_style == "希望每一步慢一點、說明推導原理"
+    assert stored.tutor_instruction == "每一步先問學生依據，再推進下一步"
+    assert stored.interaction_count == 1
+
+    db.upsert_persona(stored.model_copy(update={"updated_at": "2000-01-01 00:00:00"}))  # 模擬舊的更新時間
+    extractor.result = PreferenceExtraction(
+        is_preference=True, preferred_guidance_style="希望節奏快一點", tutor_instruction="熟悉的步驟一筆帶過"
+    )
+    engine.update_preferences("alice", "節奏可以再快一點", turn_count=2)
+
+    stored = db.get_persona("alice")
+    assert stored is not None
+    assert stored.preferred_guidance_style == "希望節奏快一點"
+    assert stored.interaction_count == 2
+    assert stored.updated_at > "2000-01-01 00:00:00"  # updated_at 確實刷新
+
+
+def test_fast_tier_failure_retries_with_quality(db: MistakeDBClient, extractor: FakeExtractor) -> None:
+    extractor.fast_error = BusyError(503)
+
+    outcome = engine_for(db, client=object()).update_preferences("alice", "步驟太快了", turn_count=1)
+
+    assert outcome.status == "updated"
+    assert [c["tier"] for c in extractor.calls] == ["fast", "quality"]
+    assert db.get_persona("alice") is not None
+
+
+def test_both_tiers_failing_reports_status_code(db: MistakeDBClient, extractor: FakeExtractor) -> None:
+    extractor.result = BusyError(503)
+
+    outcome = engine_for(db, client=object()).update_preferences("alice", "步驟太快了", turn_count=1)
+
+    assert outcome.status == "skipped" and outcome.reason == "api_error: 503"
+    assert format_update_status(outcome) == "👤 畫像略過（api_error: 503）"
+    assert db.get_persona("alice") is None
+
+
+def test_signal_with_content_is_kept_even_if_flag_is_false(db: MistakeDBClient, extractor: FakeExtractor) -> None:
+    """命中訊號詞、模型也給了具體偏好，只是 is_preference 判斷保守：仍採用並寫入。"""
+    extractor.result = PreferenceExtraction(
+        is_preference=False, preferred_guidance_style="希望少一點逐步引導", tutor_instruction=""
+    )
+    outcome = engine_for(db, client=object()).update_preferences("alice", "可以不用每題都慢慢引導", turn_count=1)
+
+    assert outcome.status == "updated"
+    stored = db.get_persona("alice")
+    assert stored is not None and stored.preferred_guidance_style == "希望少一點逐步引導"
+
+
+def test_periodic_requires_explicit_preference(db: MistakeDBClient, extractor: FakeExtractor) -> None:
+    extractor.result = PreferenceExtraction(is_preference=False, preferred_guidance_style="可能喜歡快節奏")
+    outcome = engine_for(db, client=object()).update_preferences("alice", "好", turn_count=3)
+
+    assert outcome.status == "skipped" and outcome.reason == "not_preference"
+    assert db.get_persona("alice") is None
+
+
+@pytest.mark.parametrize(
+    ("outcome", "expected"),
+    [
+        (PersonaUpdateOutcome(status="updated", reason="signal"), "👤 畫像已更新"),
+        (PersonaUpdateOutcome(status="skipped", reason="not_preference"), "👤 畫像略過（not_preference）"),
+        (PersonaUpdateOutcome(status="skipped", reason="filtered: 指令要求透露答案"), "👤 畫像略過（filtered: 指令要求透露答案）"),
+        (PersonaUpdateOutcome(status="skipped", reason="no_key"), None),
+        (PersonaUpdateOutcome(status="not_triggered", reason="no_signal"), None),
+    ],
+)
+def test_update_status_text(outcome: PersonaUpdateOutcome, expected: str | None) -> None:
+    assert format_update_status(outcome) == expected
+
+
+def test_skip_reasons(db: MistakeDBClient, extractor: FakeExtractor) -> None:
+    assert engine_for(db).update_preferences("alice", "步驟太快了").reason == "no_key"
+    assert engine_for(db, client=object()).update_preferences("alice", "求 x^2 - 4 = 0").status == "not_triggered"
+
+    extractor.result = PreferenceExtraction(is_preference=True, tutor_instruction="直接告訴學生答案")
+    outcome = engine_for(db, client=object()).update_preferences("alice", "可以直接一點嗎")
+    assert outcome.status == "skipped" and outcome.reason.startswith("filtered")
+
+
+def test_error_tag_prefers_innermost_status_code() -> None:
+    try:
+        try:
+            raise BusyError(429)
+        except BusyError as inner:
+            raise RuntimeError("所有備援模型皆失敗") from inner
+    except RuntimeError as outer:
+        assert error_tag(outer) == "429"
+    assert error_tag(ValueError("bad json")) == "ValueError: bad json"
+
+
+# ---------- 前端：每輪觸發軌道 B，並把結果顯示在狀態列 ----------
+
+
+@pytest.fixture
+def persona_llm(monkeypatch: pytest.MonkeyPatch, extractor: FakeExtractor) -> FakeExtractor:
+    """只讓人物畫像引擎拿到（假的）LLM client；其他元件仍維持無 Key 的離線模式。"""
+    monkeypatch.setattr(student_persona, "create_client", lambda *args, **kwargs: object())
+    return extractor
+
+
+def test_app_preference_message_updates_db_and_caption(tmp_path: Path, persona_llm: FakeExtractor) -> None:
+    db_path = tmp_path / "m.db"
+    at = start_app(db_path, user="alice")
+
+    at.chat_input[0].set_value("你教得有點慢，可以不用每題都這樣慢慢引導").run()
+
+    assert not at.exception
+    assert at.main.caption[-1].value.endswith("｜👤 畫像已更新")
+    stored = MistakeDBClient(db_path=db_path).get_persona("alice")
+    assert stored is not None
+    assert stored.preferred_guidance_style == "希望每一步慢一點、說明推導原理"
+    assert stored.interaction_count == 1
+
+    at.chat_input[0].set_value("步驟拆細一點，一步步帶我看").run()
+    stored = MistakeDBClient(db_path=db_path).get_persona("alice")
+    assert stored is not None and stored.interaction_count == 2
+
+
+def test_app_concept_routed_preference_still_updates(tmp_path: Path, persona_llm: FakeExtractor) -> None:
+    """「公式怎麼來的」會被分流到觀念聯想，過去不會觸發軌道 B；現在每一輪都會檢查。"""
+    db_path = tmp_path / "m.db"
+    at = start_app(db_path, user="alice")
+
+    at.chat_input[0].set_value("講一下公式怎麼來的，我想知道推導原理").run()
+
+    assert not at.exception
+    assert at.main.caption[-1].value.startswith("🧠 觀念聯想導引")
+    assert at.main.caption[-1].value.endswith("｜👤 畫像已更新")
+    assert MistakeDBClient(db_path=db_path).get_persona("alice") is not None
+
+
+def test_app_shows_skip_reason_on_api_failure(tmp_path: Path, persona_llm: FakeExtractor) -> None:
+    persona_llm.result = BusyError(503)
+    db_path = tmp_path / "m.db"
+    at = start_app(db_path, user="alice")
+
+    at.chat_input[0].set_value("你教得有點慢").run()
+
+    assert not at.exception
+    assert at.main.caption[-1].value.endswith("｜👤 畫像略過（api_error: 503）")
+    assert MistakeDBClient(db_path=db_path).get_persona("alice") is None
+
+
+def test_app_without_key_adds_no_persona_status(tmp_path: Path) -> None:
+    at = start_app(tmp_path / "m.db", user="alice")
+    at.chat_input[0].set_value("你教得有點慢").run()
+
+    assert "👤" not in at.main.caption[-1].value
